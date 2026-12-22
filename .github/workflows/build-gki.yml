@@ -43,7 +43,7 @@ jobs:
           # Cố định số phiên bản, vì sandbox của Bazel có thể không đọc được git
           VER=$((30000 + $(git -C KernelSU rev-list --count HEAD) - 4001))
           SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
-          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := v3.0.0-$SHA@builtin|" KernelSU/kernel/Makefile
+          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := 3.0.0-tama2410@builtin|" KernelSU/kernel/Makefile
           echo "KSU $VER ($SHA)" | tee ../versions.txt
 
       - name: Patch SUSFS
@@ -79,11 +79,14 @@ jobs:
       - name: Build
         run: |
           cd kernel
-          sed -i 's/ -kwanlavi//' build/kernel/kleaf/impl/stamp.bzl || true
+          grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
           tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
 
       - name: Đóng gói AnyKernel3
         run: |
+          # Dừng nếu tên kernel chưa đổi đúng
+          grep -a -m1 'Linux version 6.6.118' dist/Image
+          grep -aq '6.6.118-android15-8-kwanlavi-4k' dist/Image
           git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
           cp dist/Image ak3/
           cp versions.txt ak3/
