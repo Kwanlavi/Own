@@ -1,105 +1,114 @@
-name: GKI 6.12.38 kwanlavi
-on: workflow_dispatch
-
-env:
-  BRANCH: android16-6.12-2025-09
-  KSU_COMMIT: 4bec532dd447e2852aa8932afa768255350c103a
-  SUSFS_COMMIT: 89d77f3575e626ee6ad9f820de5b8ee24ca87951
+name: GKI 6.12.38 SukiSU Nova + SUSFS + NoMount
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_ref:
+        description: "Nhánh/commit susfs4ksu"
+        default: gki-android16-6.12
+      nomount_ref:
+        description: "Tag NoMount"
+        default: v2.4.0
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
     steps:
-      - name: Chuẩn bị máy
+      - name: Dọn đĩa và cài công cụ
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo apt-get install -y repo zip
+          sudo apt-get install -y repo zip patch curl git
 
-      - name: Tải source kernel
+      - name: Tải source GKI (nhánh 2025-09 = 6.12.38)
         run: |
           mkdir kernel && cd kernel
-          repo init -u https://android.googlesource.com/kernel/manifest -b common-$BRANCH --depth=1
-          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/$BRANCH" | grep -q .; then
-            sed -i "s#\"$BRANCH\"#\"deprecated/$BRANCH\"#g" .repo/manifests/default.xml
+          B=common-android16-6.12-2025-09
+          repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android16-6.12-2025-09" | grep -q .; then
+            sed -i 's#"android16-6.12-2025-09"#"deprecated/android16-6.12-2025-09"#g' .repo/manifests/default.xml
           fi
           repo sync -c -j8 --no-tags --no-clone-bundle
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
           grep -qx 'SUBLEVEL = 38' common/Makefile
 
-      - name: SukiSU Nova
+      - name: SukiSU Nova (nhánh builtin, có sẵn phần SUSFS phía KSU)
         run: |
           cd kernel
           git clone -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
-          git -C KernelSU checkout -q $KSU_COMMIT
           ln -s ../../KernelSU/kernel common/drivers/kernelsu
           echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
           sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          # Cố định số phiên bản, vì sandbox của Bazel có thể không đọc được git
           VER=$((30000 + $(git -C KernelSU rev-list --count HEAD) - 4001))
+          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
           sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := 3.0.0-tama2410@builtin|" KernelSU/kernel/Makefile
-          # Kernel 6.8 trở lên: security_add_hooks cần struct lsm_id
-          python3 - <<'PY'
-          p = 'KernelSU/kernel/hook/lsm_hook.c'
-          s = open(p).read()
-          old = '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");\n'
-          assert old in s
-          new = ('    static const struct lsm_id ksu_lsmid = { .name = "ksu", .id = LSM_ID_UNDEF };\n'
-                 '    security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), &ksu_lsmid);\n')
-          open(p, 'w').write(s.replace(old, new, 1))
-          PY
+          echo "KSU $VER ($SHA)" | tee ../versions.txt
 
-      - name: SUSFS
+      - name: Patch SUSFS
         run: |
-          git clone https://github.com/Zhanfg/susfs4ksu
-          git -C susfs4ksu checkout -q $SUSFS_COMMIT
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git || git clone https://github.com/Zhanfg/susfs4ksu.git
+          git -C susfs4ksu checkout "$SUSFS_REF"
           P=$PWD/susfs4ksu/kernel_patches
           cp $P/fs/* kernel/common/fs/
           cp $P/include/linux/* kernel/common/include/linux/
           cd kernel/common
           patch -p1 --fuzz=3 < $P/50_add_susfs_in_gki-android16-6.12.patch
-          # patch đặt một khối của show_smap nhầm vào smaps_rollup_open: chuyển về đúng chỗ
-          python3 - <<'PY'
-          import re
-          p = 'fs/proc/task_mmu.c'
-          s = open(p).read()
-          m = re.search(r'#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif \(vma->vm_file\) \{\n.*?\n#endif[^\n]*\n\n?', s, re.S)
-          assert m
-          block = m.group(0)
-          s = s[:m.start()] + s[m.end():]
-          i = s.index('static int show_smap(struct seq_file *m, void *v)')
-          j = s.index('\n', s.index('struct mem_size_stats mss', i)) + 1
-          open(p, 'w').write(s[:j] + '\n' + block + s[j:])
-          PY
+          grep '#define SUSFS_VERSION' include/linux/susfs.h | tee -a ../../versions.txt
 
-      - name: NoMount
+      - name: Thêm NoMount (built-in)
         run: |
-          git clone -b v2.4.0 https://github.com/maxsteeel/nomount
+          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount
           mkdir kernel/common/fs/nomount
           cp nomount/kernel/src/* kernel/common/fs/nomount/
-          echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$(git -C nomount rev-list --count HEAD)\\\"" >> kernel/common/fs/nomount/Makefile
+          N=$(git -C nomount rev-list --count HEAD)
+          echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
           echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
           sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
+          echo "NoMount $NOMOUNT_REF" >> versions.txt
+
+      - name: Cấu hình
+        run: |
+          cd kernel/common
+          # KSU, KSU_SUSFS, NOMOUNT đều "default y" nên không thêm vào gki_defconfig
+          sed -i 's/check_defconfig//' build.config.gki
+          rm -f android/abi_gki_protected_exports_*
+          # rust_binder.ko không được build ra, bỏ khỏi danh sách module Bazel đòi
+          grep -rl 'rust_binder\.ko' --include='*.bzl' --include=BUILD.bazel . | xargs -r sed -i '/rust_binder\.ko/d'
+          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
 
       - name: Build
         run: |
           cd kernel
-          sed -i 's/check_defconfig//' common/build.config.gki
-          rm -f common/android/abi_gki_protected_exports_*
-          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' common/BUILD.bazel
           grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
           tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
 
       - name: Đóng gói AnyKernel3
         run: |
+          # Dừng nếu KSU, SUSFS hoặc NoMount không được build vào kernel
+          for sym in ksu_ susfs_ nomount; do grep -q " [a-zA-Z] $sym" dist/System.map || { echo "Thiếu $sym"; exit 1; }; done
+          # Dừng nếu tên kernel chưa đổi đúng
           grep -a -m1 'Linux version 6.12.38' dist/Image
           grep -aqE '6\.12\.38-android16-[0-9]+-kwanlavi-4k' dist/Image
-          for sym in ksu_ susfs_ nomount; do grep -q " [a-zA-Z] $sym" dist/System.map || { echo "Thiếu $sym"; exit 1; }; done
           git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
           cp dist/Image ak3/
+          cp versions.txt ak3/
           rm -rf ak3/.git
           mkdir out
-          (cd ak3 && zip -r9 ../out/AK3-6.12.38-kwanlavi.zip .)
+          (cd ak3 && zip -r9 ../out/AK3-android16-6.12.38-SukiSUNova-SUSFS-NoMount.zip .)
+          cp versions.txt out/
 
       - uses: actions/upload-artifact@v4
         with:
           name: AnyKernel3-6.12.38
           path: out/
+
+      - name: Lưu file lỗi patch
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: kernel/common/**/*.rej
+          if-no-files-found: ignore
