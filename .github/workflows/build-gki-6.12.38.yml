@@ -72,7 +72,7 @@ jobs:
       - name: Cấu hình
         run: |
           cd kernel/common
-          printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/gki_defconfig
+          # KSU, KSU_SUSFS, NOMOUNT đều "default y" nên không thêm vào gki_defconfig
           sed -i 's/check_defconfig//' build.config.gki
           rm -f android/abi_gki_protected_exports_*
           sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
@@ -85,6 +85,8 @@ jobs:
 
       - name: Đóng gói AnyKernel3
         run: |
+          # Dừng nếu KSU, SUSFS hoặc NoMount không được build vào kernel
+          for sym in ksu_ susfs_ nomount; do grep -q " [a-zA-Z] $sym" dist/System.map || { echo "Thiếu $sym"; exit 1; }; done
           # Dừng nếu tên kernel chưa đổi đúng
           grep -a -m1 'Linux version 6.12.38' dist/Image
           grep -aqE '6\.12\.38-android16-[0-9]+-kwanlavi-4k' dist/Image
