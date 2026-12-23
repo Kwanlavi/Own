@@ -70,16 +70,19 @@ jobs:
           assert body.count(a) == 1, 'không tìm thấy chỗ chèn'
           mark = (
               '\t/* hide_dirty_sepolicy_marks */\n'
-              '\tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||\n'
-              '\t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
-              '\t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
-              '\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))\n'
-              '\t\tavd.allowed = 0;\n'
+              '\tif (current_uid().val >= 10000) {\n'
+              '\t\tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))\n'
+              '\t\t\tavd.allowed = 0;\n'
+              '\t}\n'
           )
           s = s[:i] + body.replace(a, a + mark) + s[j:]
           open(p, 'w').write(s)
           PY
-          grep -A6 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c
+          grep -q 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c || { echo "Patch thất bại"; exit 1; }
+          grep -A10 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c
           echo "hide_dirty_sepolicy_marks" >> ../../versions.txt
 
       - name: Thêm NoMount (built-in)
