@@ -1,4 +1,4 @@
-name: GKI A15-6.6.118 SUSFS + NoMount, Selinux
+name: GKI A15-6.6.118 SUSFS + NoMount
 on:
   workflow_dispatch:
     inputs:
@@ -60,7 +60,6 @@ jobs:
       - name: Vá hide_dirty_sepolicy_marks
         run: |
           cd kernel/common
-          # Theo PR #95 của WildKernels/kernel_patches (commit d068d154), chèn theo tên hàm vì bản gốc viết cho 5.10
           python3 - <<'PY'
           p = 'security/selinux/selinuxfs.c'
           s = open(p).read()
@@ -69,14 +68,14 @@ jobs:
           body = s[i:j]
           a = '\tsusfs_security_compute_av_user(ssid, tsid, tclass, &avd);\n'
           assert body.count(a) == 1, 'không tìm thấy chỗ chèn'
-          mark = """
-          \t/* hide_dirty_sepolicy_marks */
-          \tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||
-          \t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||
-          \t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||
-          \t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))
-          \t\tavd.allowed = 0;
-          """
+          mark = (
+              '\t/* hide_dirty_sepolicy_marks */\n'
+              '\tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||\n'
+              '\t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))\n'
+              '\t\tavd.allowed = 0;\n'
+          )
           s = s[:i] + body.replace(a, a + mark) + s[j:]
           open(p, 'w').write(s)
           PY
