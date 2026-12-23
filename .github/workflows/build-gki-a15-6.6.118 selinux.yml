@@ -1,0 +1,135 @@
+name: GKI A15-6.6.118 SUSFS + NoMount, Selinux
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_ref:
+        description: "Nhánh/commit susfs4ksu"
+        default: gki-android15-6.6
+      nomount_ref:
+        description: "Tag NoMount"
+        default: v2.4.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+    steps:
+      - name: Dọn đĩa và cài công cụ
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y repo zip patch curl git
+
+      - name: Tải source GKI (nhánh 2026-01 = 6.6.118)
+        run: |
+          mkdir kernel && cd kernel
+          B=common-android15-6.6-2026-01
+          repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android15-6.6-2026-01" | grep -q .; then
+            sed -i 's#"android15-6.6-2026-01"#"deprecated/android15-6.6-2026-01"#g' .repo/manifests/default.xml
+          fi
+          repo sync -c -j8 --no-tags --no-clone-bundle
+          grep -qx 'SUBLEVEL = 118' common/Makefile
+
+      - name: SukiSU Nova (nhánh builtin, có sẵn phần SUSFS phía KSU)
+        run: |
+          cd kernel
+          git clone -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          ln -s ../../KernelSU/kernel common/drivers/kernelsu
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          # Cố định số phiên bản, vì sandbox của Bazel có thể không đọc được git
+          VER=$((30000 + $(git -C KernelSU rev-list --count HEAD) - 4001))
+          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := 3.0.0-tama2410@builtin|" KernelSU/kernel/Makefile
+          echo "KSU $VER ($SHA)" | tee ../versions.txt
+
+      - name: Patch SUSFS
+        run: |
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git || git clone https://github.com/Zhanfg/susfs4ksu.git
+          git -C susfs4ksu checkout "$SUSFS_REF"
+          P=$PWD/susfs4ksu/kernel_patches
+          cp $P/fs/* kernel/common/fs/
+          cp $P/include/linux/* kernel/common/include/linux/
+          cd kernel/common
+          patch -p1 --fuzz=3 < $P/50_add_susfs_in_gki-android15-6.6.patch
+          grep '#define SUSFS_VERSION' include/linux/susfs.h | tee -a ../../versions.txt
+
+      - name: Vá hide_dirty_sepolicy_marks
+        run: |
+          cd kernel/common
+          # Theo PR #95 của WildKernels/kernel_patches (commit d068d154), chèn theo tên hàm vì bản gốc viết cho 5.10
+          python3 - <<'PY'
+          p = 'security/selinux/selinuxfs.c'
+          s = open(p).read()
+          i = s.index('static ssize_t susfs_sel_write_access(')
+          j = s.index('static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size)\n{', i)
+          body = s[i:j]
+          a = '\tsusfs_security_compute_av_user(ssid, tsid, tclass, &avd);\n'
+          assert body.count(a) == 1, 'không tìm thấy chỗ chèn'
+          mark = """
+          \t/* hide_dirty_sepolicy_marks */
+          \tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||
+          \t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||
+          \t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||
+          \t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))
+          \t\tavd.allowed = 0;
+          """
+          s = s[:i] + body.replace(a, a + mark) + s[j:]
+          open(p, 'w').write(s)
+          PY
+          grep -A6 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c
+          echo "hide_dirty_sepolicy_marks" >> ../../versions.txt
+
+      - name: Thêm NoMount (built-in)
+        run: |
+          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount
+          mkdir kernel/common/fs/nomount
+          cp nomount/kernel/src/* kernel/common/fs/nomount/
+          N=$(git -C nomount rev-list --count HEAD)
+          echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
+          echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
+          sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
+          echo "NoMount $NOMOUNT_REF" >> versions.txt
+
+      - name: Cấu hình
+        run: |
+          cd kernel/common
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/gki_defconfig
+          sed -i 's/check_defconfig//' build.config.gki
+          rm -f android/abi_gki_protected_exports_*
+          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+
+      - name: Build
+        run: |
+          cd kernel
+          grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
+          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+
+      - name: Đóng gói AnyKernel3
+        run: |
+          # Dừng nếu tên kernel chưa đổi đúng
+          grep -a -m1 'Linux version 6.6.118' dist/Image
+          grep -aq '6.6.118-android15-8-kwanlavi-4k' dist/Image
+          git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
+          cp dist/Image ak3/
+          cp versions.txt ak3/
+          rm -rf ak3/.git
+          mkdir out
+          (cd ak3 && zip -r9 ../out/AK3-android15-6.6.118-SukiSUNova-SUSFS-NoMount.zip .)
+          cp versions.txt out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-6.6.118
+          path: out/
+
+      - name: Lưu file lỗi patch
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: kernel/common/**/*.rej
+          if-no-files-found: ignore
