@@ -1,4 +1,4 @@
-name: GKI A15-6.6.118 SUSFS + NoMount
+name: GKI A15-6.6.118 SUSFS NoMount + SELinux
 on:
   workflow_dispatch:
     inputs:
