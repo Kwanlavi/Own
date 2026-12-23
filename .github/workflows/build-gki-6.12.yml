@@ -22,15 +22,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y repo zip patch curl git
 
-      - name: Tải source GKI (nhánh 2025-06 = 6.12.30)
+      - name: Tải source GKI (nhánh 2025-07 = 6.12.30)
         run: |
           mkdir kernel && cd kernel
-          B=common-android16-6.12-2025-06
+          B=common-android16-6.12-2025-07
           repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
-          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android16-6.12-2025-06" | grep -q .; then
-            sed -i 's#"android16-6.12-2025-06"#"deprecated/android16-6.12-2025-06"#g' .repo/manifests/default.xml
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android16-6.12-2025-07" | grep -q .; then
+            sed -i 's#"android16-6.12-2025-07"#"deprecated/android16-6.12-2025-07"#g' .repo/manifests/default.xml
           fi
           repo sync -c -j8 --no-tags --no-clone-bundle
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
           grep -qx 'SUBLEVEL = 30' common/Makefile
 
       - name: SukiSU Nova (nhánh builtin, có sẵn phần SUSFS phía KSU)
