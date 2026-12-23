@@ -74,8 +74,10 @@ jobs:
               '\t\tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||\n'
               '\t\t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
               '\t\t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
-              '\t\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0")))\n'
+              '\t\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0"))) {\n'
+              '\t\t\tpr_info("hide_dirty_sepolicy_marks active\\n");\n'
               '\t\t\tavd.allowed = 0;\n'
+              '\t\t}\n'
               '\t}\n'
           )
           s = s[:i] + body.replace(a, a + mark) + s[j:]
@@ -107,6 +109,9 @@ jobs:
       - name: Build
         run: |
           cd kernel
+          # Xoá cache Bazel và thư mục out cũ để buộc biên dịch lại selinuxfs.c
+          rm -rf ~/.cache/bazel
+          rm -rf out/
           grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
           tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
 
