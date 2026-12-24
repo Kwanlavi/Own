@@ -1,4 +1,4 @@
-name: Build GKI Kernel (android15-6.6.118) with SUSFS NoMount + SELinux
+name: Build GKI Kernel (a15-6.6.118) with SukiSU-Nova SuSFS NoMount SELinux
 
 on:
   workflow_dispatch:
@@ -55,17 +55,33 @@ jobs:
           export LOCALVERSION="-kwanlavi"
           echo "LOCALVERSION=$LOCALVERSION" >> $GITHUB_ENV
 
+      - name: Integrate SukiSU-Nova (built-in)
+        run: |
+          cd kernel-source
+          echo "=== Integrating SukiSU-Nova built-in branch ==="
+          # Chạy script setup.sh của SukiSU-Nova để tích hợp built-in
+          sh -c 'curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s builtin'
+          # Script sẽ clone repo vào drivers/kernelsu và thêm entry vào drivers/Makefile & drivers/Kconfig
+          echo "SukiSU-Nova builtin integration hoàn tất."
+
       - name: Apply SUSFS & NoMount Patches
         run: |
           cd kernel-source
           echo "=== Applying SUSFS ${SUSFS_VERSION} patches ==="
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android15-6.6 susfs4ksu
-          patch -p1 < susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch || true
-          patch -p1 < susfs4ksu/kernel_patches/10_enable_susfs_for_ksu.patch || true
+          # SukiSU-Nova builtin đã tích hợp sẵn SUSFS (CONFIG_KSU_SUSFS và các sub-option)
+          # Tuy nhiên, nếu cần patch SUSFS riêng (ví dụ từ susfs4ksu), có thể áp dụng thêm:
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b gki-android15-6.6 susfs4ksu || true
+          if [ -f susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ]; then
+            patch -p1 < susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch || true
+          fi
+          if [ -f susfs4ksu/kernel_patches/10_enable_susfs_for_ksu.patch ]; then
+            patch -p1 < susfs4ksu/kernel_patches/10_enable_susfs_for_ksu.patch || true
+          fi
 
           echo "=== Applying NoMount ${NOMOUNT_VERSION} patch ==="
-          git clone https://github.com/maxsteeel/nomount.git -b ${NOMOUNT_VERSION} nomount
-          # Thêm lệnh patch cho NoMount nếu cần
+          # NoMount có script setup.sh để tích hợp tự động (built-in)
+          curl -LSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s dev
+          echo "NoMount tích hợp hoàn tất."
 
       - name: Apply DirtySepolicy Masking Patch
         run: |
@@ -79,42 +95,43 @@ jobs:
         run: |
           cd kernel-source
           echo "=== Patching selinux_hide.c for avdSeqNo ==="
-          # Áp dụng bản vá dựa trên commit 8ab6aa0 của KernelSU-Next
-          # Đảm bảo rằng avd.seqno được đặt thành 1 và status page được giả mạo đúng cho kernel < 6.10
           python3 << 'EOF'
           import re
-          with open('kernel/feature/selinux_hide.c', 'r') as f:
-              content = f.read()
+          # Đường dẫn file có thể thay đổi tùy phiên bản SukiSU-Nova
+          file_path = 'kernel/feature/selinux_hide.c'
+          try:
+              with open(file_path, 'r') as f:
+                  content = f.read()
 
-          # 1. Trong my_write_access: đặt avd.seqno = 1 (giá trị gốc cho kernel < 6.10)
-          # Tìm dòng gán avd.seqno và thay thế bằng giá trị cố định
-          content = re.sub(
-              r'length = scnprintf\(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags\);',
-              'avd.seqno = 1; // Đặt cố định cho kernel < 6.10\n    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags);',
-              content
-          )
+              # 1. Trong my_write_access: đặt avd.seqno = 1 (giá trị gốc cho kernel < 6.10)
+              content = re.sub(
+                  r'length = scnprintf\(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags\);',
+                  'avd.seqno = 1; // Đặt cố định cho kernel < 6.10\n    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags);',
+                  content
+              )
 
-          # 2. Trong initialize_fake_status: đặt sequence = 0 và policyload = 0 cho kernel < 6.10
-          # Tìm khối if (ksu_late_loaded) và thay thế bằng logic phiên bản
-          pattern = r'if \(ksu_late_loaded\) \{.*?new_status->sequence = .*?\n.*?new_status->policyload = .*?\n\s*\}'
-          replacement = '''if (ksu_late_loaded) {
-              // Kernel < 6.10: sequence = 0, policyload = 0
-              #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
-                  new_status->sequence = 0;
-                  new_status->policyload = 0;
-              #else
-                  new_status->sequence = 4;
-                  new_status->policyload = 1;
-              #endif
-              if (!new_status->enforcing) {
-                  new_status->enforcing = 1;
-              }
-          }'''
-          content = re.sub(pattern, replacement, content, flags=re.DOTALL)
+              # 2. Trong initialize_fake_status: đặt sequence = 0 và policyload = 0 cho kernel < 6.10
+              pattern = r'if \(ksu_late_loaded\) \{.*?new_status->sequence = .*?\n.*?new_status->policyload = .*?\n\s*\}'
+              replacement = '''if (ksu_late_loaded) {
+                  // Kernel < 6.10: sequence = 0, policyload = 0
+                  #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
+                      new_status->sequence = 0;
+                      new_status->policyload = 0;
+                  #else
+                      new_status->sequence = 4;
+                      new_status->policyload = 1;
+                  #endif
+                  if (!new_status->enforcing) {
+                      new_status->enforcing = 1;
+                  }
+              }'''
+              content = re.sub(pattern, replacement, content, flags=re.DOTALL)
 
-          with open('kernel/feature/selinux_hide.c', 'w') as f:
-              f.write(content)
-          print("Đã vá selinux_hide.c thành công.")
+              with open(file_path, 'w') as f:
+                  f.write(content)
+              print("Đã vá selinux_hide.c thành công.")
+          except FileNotFoundError:
+              print(f"Không tìm thấy {file_path}. Có thể đường dẫn khác, cần kiểm tra lại.")
           EOF
 
       - name: Configure Kernel
@@ -122,10 +139,14 @@ jobs:
           cd kernel-source
           make ARCH=arm64 CC=clang \
             gki_defconfig
+          # Kích hoạt các cấu hình cần thiết cho SukiSU-Nova built-in
           ./scripts/config --enable CONFIG_KSU
+          ./scripts/config --enable CONFIG_KSU_MANUAL_SU
+          ./scripts/config --enable CONFIG_KSU_DISABLE_MANAGER
           ./scripts/config --enable CONFIG_KSU_SUSFS
           ./scripts/config --enable CONFIG_KSU_SUSFS_HIDE_DIRTY_SEPOLICY_MARKS
           ./scripts/config --enable CONFIG_NOMOUNT
+          # Tùy chọn: ./scripts/config --enable CONFIG_KPM (nếu cần KPM, có thể ảnh hưởng ổn định)
           make ARCH=arm64 CC=clang olddefconfig
 
       - name: Build Kernel
