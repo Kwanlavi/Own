@@ -1,0 +1,213 @@
+name: GKI 6.6.118 SukiSU Nova 3.0.0 + SUSFS 2.4.0 + NoMount 2.4.0 + SELinux DirtyPatch V2
+
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_ref:
+        description: "Nhánh/commit susfs4ksu"
+        default: gki-android15-6.6
+      nomount_ref:
+        description: "Tag NoMount"
+        default: v2.4.0
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+    steps:
+      - name: Dọn đĩa và cài công cụ
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y repo zip patch curl git python3 python-is-python3
+
+      - name: Tải source GKI (nhánh 2026-01 = 6.6.118)
+        run: |
+          set -euo pipefail
+          mkdir kernel && cd kernel
+          B=common-android15-6.6-2026-01
+          repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android15-6.6-2026-01" | grep -q .; then
+            sed -i 's#"android15-6.6-2026-01"#"deprecated/android15-6.6-2026-01"#g' .repo/manifests/default.xml
+          fi
+          repo sync -c -j$(nproc) --no-tags --no-clone-bundle
+          grep -qx 'SUBLEVEL = 118' common/Makefile || { echo "SUBLEVEL không phải 118"; exit 1; }
+
+      - name: SukiSU Nova (nhánh builtin, có sẵn phần SUSFS phía KSU)
+        run: |
+          set -euo pipefail
+          cd kernel
+          git clone -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          ln -s ../../KernelSU/kernel common/drivers/kernelsu
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          # Cố định số phiên bản và full version v3.0.0-tama2410@builtin
+          VER=$((30000 + $(git -C KernelSU rev-list --count HEAD) - 4001))
+          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := 3.0.0-tama2410@builtin|" KernelSU/kernel/Makefile
+          {
+            echo "KSU_VERSION=$VER ($SHA)"
+            echo "KSU_VERSION_FULL=3.0.0-tama2410@builtin"
+          } | tee ../versions.txt
+
+      - name: Vá selinux_hide.c (Chống Duck Detector)
+        run: |
+          set -euo pipefail
+          cd kernel
+          python3 << 'EOF'
+          import os, sys
+          hide_file = 'KernelSU/kernel/feature/selinux_hide.c'
+          if not os.path.exists(hide_file):
+              print("LỖI: Không tìm thấy selinux_hide.c!")
+              sys.exit(1)
+          content = open(hide_file).read()
+          # 1. avd.seqno = 1 (theo commit 8ab6aa0 cho kernel < 6.10)
+          if 'avd.seqno = 1;' not in content:
+              old = 'security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);'
+              if old not in content:
+                  print("LỖI: không tìm thấy chuỗi chèn avd.seqno")
+                  sys.exit(1)
+              content = content.replace(old, old + '\n    avd.seqno = 1;')
+          # 2. sequence/policyload cho kernel < 6.10
+          if 'new_status->sequence = 0;' not in content:
+              old = 'new_status->sequence = 4;\n        new_status->policyload = 1;'
+              if old not in content:
+                  print("LỖI: không tìm thấy chuỗi chèn sequence/policyload")
+                  sys.exit(1)
+              content = content.replace(
+                  old,
+                  '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)\n'
+                  '        new_status->sequence = 4;\n'
+                  '        new_status->policyload = 1;\n'
+                  '#else\n'
+                  '        new_status->sequence = 0;\n'
+                  '        new_status->policyload = 0;\n'
+                  '#endif'
+              )
+          open(hide_file, 'w').write(content)
+          print("Đã vá selinux_hide.c thành công.")
+          EOF
+          grep -q 'avd.seqno = 1;' KernelSU/kernel/feature/selinux_hide.c
+          grep -q 'new_status->sequence = 0;' KernelSU/kernel/feature/selinux_hide.c
+          echo "SELINUX_HIDE_PATCH=avd.seqno=1,sequence=0" >> ../versions.txt
+
+      - name: Patch SUSFS 2.4.0
+        run: |
+          set -euo pipefail
+          git clone --depth 1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git \
+            || git clone --depth 1 -b "$SUSFS_REF" https://github.com/Zhanfg/susfs4ksu.git
+          P=$PWD/susfs4ksu/kernel_patches
+          cp $P/fs/* kernel/common/fs/
+          cp $P/include/linux/* kernel/common/include/linux/
+          cd kernel/common
+          patch -p1 --fuzz=3 < $P/50_add_susfs_in_gki-android15-6.6.patch
+          grep '#define SUSFS_VERSION' include/linux/susfs.h | tee -a ../../versions.txt
+          # Verify selinux_hide.c không bị SUSFS ghi đè
+          grep -q 'avd.seqno = 1;' ../KernelSU/kernel/feature/selinux_hide.c \
+            || { echo "SUSFS ghi đè selinux_hide.c!"; exit 1; }
+
+      - name: Vá hide_dirty_sepolicy_marks (DirtySepolicy trong selinuxfs.c)
+        run: |
+          set -euo pipefail
+          cd kernel/common
+          python3 - <<'PY'
+          import sys
+          p = 'security/selinux/selinuxfs.c'
+          s = open(p).read()
+          i = s.index('static ssize_t susfs_sel_write_access(')
+          j = s.index('static ssize_t handle_sel_write_access(struct file *file, char *buf, size_t size)\n{', i)
+          body = s[i:j]
+          a = '\tsusfs_security_compute_av_user(ssid, tsid, tclass, &avd);\n'
+          if body.count(a) != 1:
+              print(f"LỖI: tìm thấy {body.count(a)} lần chuỗi chèn, cần đúng 1 lần")
+              print(body[:2000])
+              sys.exit(1)
+          mark = (
+              '\t/* hide_dirty_sepolicy_marks */\n'
+              '\tif (current_uid().val >= 10000) {\n'
+              '\t\tif ((!strcmp(scon, "u:r:shell:s0") && !strcmp(tcon, "u:r:su:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:kernel:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:zygote:s0") && !strcmp(tcon, "u:object_r:adb_data_file:s0")) ||\n'
+              '\t\t    (!strcmp(scon, "u:r:untrusted_app:s0") && !strcmp(tcon, "u:r:ksu:s0"))) {\n'
+              '\t\t\tpr_info("hide_dirty_sepolicy_marks active\\n");\n'
+              '\t\t\tavd.allowed = 0;\n'
+              '\t\t}\n'
+              '\t}\n'
+          )
+          s = s[:i] + body.replace(a, a + mark) + s[j:]
+          open(p, 'w').write(s)
+          PY
+          grep -q 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c \
+            || { echo "Patch thất bại"; exit 1; }
+          grep -A10 'hide_dirty_sepolicy_marks' security/selinux/selinuxfs.c
+          echo "HIDE_DIRTY_SEPOLICY=active" >> ../../versions.txt
+
+      - name: Thêm NoMount (built-in)
+        run: |
+          set -euo pipefail
+          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount
+          mkdir kernel/common/fs/nomount
+          cp nomount/kernel/src/* kernel/common/fs/nomount/
+          N=$(git -C nomount rev-list --count HEAD)
+          echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
+          echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
+          sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
+          echo "NOMOUNT=$NOMOUNT_REF (commits=$N)" >> versions.txt
+
+      - name: Cấu hình
+        run: |
+          set -euo pipefail
+          cd kernel/common
+          printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/gki_defconfig
+          sed -i 's/check_defconfig//' build.config.gki
+          rm -f android/abi_gki_protected_exports_*
+          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+
+      - name: Verify tất cả patch
+        run: |
+          set -euo pipefail
+          grep -q 'avd.seqno = 1;' kernel/KernelSU/kernel/feature/selinux_hide.c
+          grep -q 'new_status->sequence = 0;' kernel/KernelSU/kernel/feature/selinux_hide.c
+          grep -q 'hide_dirty_sepolicy_marks' kernel/common/security/selinux/selinuxfs.c
+          grep -q 'SUSFS_VERSION' kernel/common/include/linux/susfs.h
+          echo "Tất cả patch đã áp dụng thành công."
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          cd kernel
+          # Xoá cache Bazel và thư mục out cũ để buộc biên dịch lại selinuxfs.c
+          rm -rf ~/.cache/bazel
+          rm -rf out/
+          # Thay maybe-dirty thành kwanlavi
+          grep -rl 'maybe-dirty' build/kernel common/scripts 2>/dev/null | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
+          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+
+      - name: Đóng gói AnyKernel3
+        run: |
+          set -euo pipefail
+          grep -a -m1 'Linux version 6.6.118' dist/Image || { echo "Kernel version không đúng!"; exit 1; }
+          grep -aq '6.6.118-android15-8-kwanlavi-4k' dist/Image || { echo "Kernel name không đúng!"; exit 1; }
+          git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
+          cp dist/Image ak3/
+          cp versions.txt ak3/
+          rm -rf ak3/.git
+          mkdir out
+          (cd ak3 && zip -r9 ../out/AK3-android15-6.6.118-SukiSUNova-SUSFS-NoMount.zip .)
+          cp versions.txt out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-6.6.118
+          path: out/
+
+      - name: Lưu file lỗi patch
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: kernel/common/**/*.rej
+          if-no-files-found: ignore
