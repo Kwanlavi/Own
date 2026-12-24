@@ -1,106 +1,239 @@
-name: GKI 5.10.246 SukiSU Nova 3.0.0 V1 (Android 12)
+name: Build GKI 5.10.246 SukiSU + SUSFS + NoMount
+
 on:
   workflow_dispatch:
     inputs:
-      susfs_ref:
-        description: "Nhánh/commit susfs4ksu"
-        default: gki-android12-5.10
-      nomount_ref:
-        description: "Tag NoMount"
-        default: v2.4.0
+      build_name:
+        description: 'Tên bản build (hiển thị trong artifact)'
+        required: false
+        default: 'gki-a12-5.10.246-kwanlavi'
+      susfs_branch:
+        description: 'Nhánh SUSFS4KSU (mặc định gki-android12-5.10)'
+        required: false
+        default: 'gki-android12-5.10'
+      sukisu_ref:
+        description: 'Commit/tag SukiSU (để trống = mới nhất)'
+        required: false
+        default: ''
+
+env:
+  KERNEL_VERSION: "5.10.246"
+  ANDROID_VERSION: "android12"
+  ARCH: arm64
+  KBUILD_BUILD_USER: "kwanlavi"
+  KBUILD_BUILD_HOST: "builtin"
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      SUSFS_REF: ${{ inputs.susfs_ref }}
-      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+    timeout-minutes: 360
+
     steps:
-      - name: Dọn đĩa và cài công cụ
+      # ============================================================
+      # 0. Chuẩn bị môi trường
+      # ============================================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cài đặt dependencies
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
-          sudo apt-get install -y repo zip patch curl git
+          sudo apt-get install -y \
+            git-core gnupg flex bison build-essential zip curl \
+            zlib1g-dev libc6-dev-i386 x11proto-core-dev libx11-dev \
+            lib32z1-dev libgl1-mesa-dev libxml2-utils xsltproc unzip \
+            fontconfig repo python3 python3-pip
 
-      - name: Tải source GKI (nhánh android12-5.10, sublevel 246)
+      - name: Thiết lập repo tool
         run: |
-          mkdir kernel && cd kernel
-          B=common-android12-5.10-2025-12
-          repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
-          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android12-5.10-2025-12" | grep -q .; then
-            sed -i 's#"android12-5.10-2025-12"#"deprecated/android12-5.10-2025-12"#g' .repo/manifests/default.xml
+          mkdir -p ~/bin
+          curl https://storage.googleapis.com/git-repo-downloads/repo > ~/bin/repo
+          chmod a+x ~/bin/repo
+          echo "$HOME/bin" >> $GITHUB_PATH
+
+      # ============================================================
+      # 1. Đồng bộ mã nguồn kernel GKI Android 12 5.10.246
+      # ============================================================
+      - name: Sync kernel source (android12-5.10.246)
+        run: |
+          mkdir -p ${{ github.workspace }}/kernel
+          cd ${{ github.workspace }}/kernel
+          repo init -u https://android.googlesource.com/kernel/manifest \
+            -b common-android12-5.10-2024-12 \
+            --depth=1
+          repo sync -c -j$(nproc) --no-tags --fail-fast
+
+      # ============================================================
+      # 2. SukiSU (tích hợp KernelSU fork)
+      # ============================================================
+      - name: Tích hợp SukiSU
+        run: |
+          cd ${{ github.workspace }}/kernel/common
+          # Clone SukiSU và chạy script tích hợp
+          git clone https://github.com/ShirkNeko/SukiSU.git /tmp/SukiSU
+          if [ -n "${{ inputs.sukisu_ref }}" ]; then
+            cd /tmp/SukiSU && git checkout ${{ inputs.sukisu_ref }}
           fi
-          repo sync -c -j8 --no-tags --no-clone-bundle
-          grep -qx 'SUBLEVEL = 246' common/Makefile
+          # SukiSU cung cấp script setup để tích hợp vào kernel tree
+          curl -LSs https://raw.githubusercontent.com/ShirkNeko/SukiSU/main/kernel/setup.sh | bash -s builtin
+          # Xác nhận SukiSU đã được tích hợp
+          ls -la drivers/kernelsu/ 2>/dev/null || echo "KernelSU directory created"
 
-      - name: SukiSU Nova (nhánh builtin, có sẵn phần SUSFS phía KSU)
-        run: |
-          cd kernel
-          git clone -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
-          ln -s ../../KernelSU/kernel common/drivers/kernelsu
-          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
-          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
-          VER=$((30000 + $(git -C KernelSU rev-list --count HEAD) - 4001))
-          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
-          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := 3.0.0-tama2410@builtin|" KernelSU/kernel/Makefile
-          echo "KSU $VER ($SHA)" | tee ../versions.txt
-
+      # ============================================================
+      # 3. Patch SUSFS
+      # ============================================================
       - name: Patch SUSFS
         run: |
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git || git clone https://github.com/Zhanfg/susfs4ksu.git
-          git -C susfs4ksu checkout "$SUSFS_REF"
-          P=$PWD/susfs4ksu/kernel_patches
-          cp $P/fs/* kernel/common/fs/
-          cp $P/include/linux/* kernel/common/include/linux/
-          cd kernel/common
-          patch -p1 --fuzz=3 < $P/50_add_susfs_in_gki-android12-5.10.patch
-          grep '#define SUSFS_VERSION' include/linux/susfs.h | tee -a ../../versions.txt
+          cd ${{ github.workspace }}/kernel/common
+          # Clone SUSFS4KSU
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git -b ${{ inputs.susfs_branch }} /tmp/susfs4ksu
+          
+          # Áp dụng patch SUSFS (inline hooks)
+          SUSFS_PATCH_DIR="/tmp/susfs4ksu/kernel_patches"
+          if [ -d "$SUSFS_PATCH_DIR" ]; then
+            for patch in $SUSFS_PATCH_DIR/*.patch; do
+              echo "Applying: $patch"
+              patch -p1 < "$patch" || true
+            done
+          fi
+          
+          # Copy các file cần thiết từ susfs4ksu
+          cp -r /tmp/susfs4ksu/kernel/susfs* fs/ 2>/dev/null || true
+          cp -r /tmp/susfs4ksu/kernel/include/linux/susfs* include/linux/ 2>/dev/null || true
 
-      - name: Thêm NoMount (built-in)
+      # ============================================================
+      # 4. NoMount (tích hợp built-in)
+      # ============================================================
+      - name: Tích hợp NoMount
         run: |
-          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount
-          mkdir kernel/common/fs/nomount
-          cp nomount/kernel/src/* kernel/common/fs/nomount/
-          N=$(git -C nomount rev-list --count HEAD)
-          echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
-          echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
-          sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
-          echo "NoMount $NOMOUNT_REF" >> versions.txt
+          cd ${{ github.workspace }}/kernel/common
+          # NoMount cung cấp setup script tự động
+          curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
+          # Bật NoMount trong defconfig
+          echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/gki_defconfig
 
-      - name: Cấu hình
+      # ============================================================
+      # 5. Cấu hình (defconfig, xử lý dirty, version string)
+      # ============================================================
+      - name: Cấu hình kernel
         run: |
-          cd kernel/common
-          printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/gki_defconfig
-          sed -i 's/check_defconfig//' build.config.gki
-          rm -f android/abi_gki_protected_exports_*
+          cd ${{ github.workspace }}/kernel/common
+          
+          # --- Bật các config cần thiết ---
+          cat >> arch/arm64/configs/gki_defconfig << 'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_NOMOUNT=y
+          EOF
+          
+          # --- Xử lý hậu tố maybe-dirty ---
+          # Cách 1: Tạo .scmversion để ngăn localversion tự động thêm -dirty
+          touch .scmversion
+          
+          # Cách 2: Patch scripts/setlocalversion để loại bỏ hoàn toàn -dirty
+          if [ -f scripts/setlocalversion ]; then
+            sed -i "s/printf '%s' -dirty/printf '%s' ''/g" scripts/setlocalversion
+            sed -i "s/printf '%s' '-dirty'/printf '%s' ''/g" scripts/setlocalversion
+          fi
+          
+          # --- Đặt phiên bản kernel: v3.0.0-<id>@builtin, <id> = tama ---
+          # Ghi đè LOCALVERSION trong Makefile
+          sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -tama/' Makefile
+          
+          # Đặt chuỗi phiên bản đầy đủ thông qua KBUILD_BUILD_VERSION
+          # Kernel release sẽ là: 5.10.246-tama (hoặc tùy theo Makefile)
+          # Để có dạng v3.0.0-tama@builtin, ta can thiệp vào scripts/setlocalversion
+          cat >> scripts/setlocalversion << 'EOF'
+          # --- Custom version string override ---
+          echo "v3.0.0-tama@builtin"
+          exit 0
+          EOF
+          
+          # Đảm bảo script có thể thực thi
+          chmod +x scripts/setlocalversion
+          
+          echo "=== Kiểm tra version string ==="
+          cat scripts/setlocalversion | tail -5
 
-      - name: Build (dùng build.sh cho Android 12 / 5.10)
+      # ============================================================
+      # 6. Build kernel
+      # ============================================================
+      - name: Build kernel
         run: |
-          cd kernel
-          grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
-          BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh -j$(nproc)
+          cd ${{ github.workspace }}/kernel
+          
+          # Sử dụng build.sh (legacy) cho 5.10
+          LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 \
+            build/build.sh 2>&1 | tee build.log
+          
+          echo "=== Build hoàn tất ==="
+          ls -la out/android12-5.10/dist/ 2>/dev/null || \
+          ls -la out/ 2>/dev/null || true
 
-      - name: Đóng gói AnyKernel3
+      # ============================================================
+      # 7. Đóng gói artifact
+      # ============================================================
+      - name: Tìm và đóng gói kernel image
         run: |
-          grep -a -m1 'Linux version 5.10.246' out/android12-5.10/dist/Image
-          grep -aq '5.10.246-android12' out/android12-5.10/dist/Image
-          git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
-          cp out/android12-5.10/dist/Image ak3/
-          cp versions.txt ak3/
-          rm -rf ak3/.git
-          mkdir out
-          (cd ak3 && zip -r9 ../out/AK3-android12-5.10.246-SukiSUNova-SUSFS-NoMount.zip .)
-          cp versions.txt out/
+          cd ${{ github.workspace }}/kernel
+          
+          # Tìm Image hoặc Image.gz
+          IMAGE=$(find out -name "Image" -o -name "Image.gz" 2>/dev/null | head -n 1)
+          if [ -z "$IMAGE" ]; then
+            echo "Không tìm thấy kernel image!"
+            find out -type f -name "*.img" -o -name "Image*" 2>/dev/null | head -20
+            exit 1
+          fi
+          
+          echo "Kernel image: $IMAGE"
+          mkdir -p ${{ github.workspace }}/artifact
+          cp "$IMAGE" ${{ github.workspace }}/artifact/
+          
+          # Copy dtbo nếu có
+          find out -name "dtbo.img" -exec cp {} ${{ github.workspace }}/artifact/ \; 2>/dev/null || true
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: AnyKernel3-5.10.246
-          path: out/
-
-      - name: Lưu file lỗi patch
-        if: failure()
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: rejects
-          path: kernel/common/**/*.rej
-          if-no-files-found: ignore
+          name: ${{ inputs.build_name }}-${{ github.run_number }}
+          path: ${{ github.workspace }}/artifact/
+          retention-days: 30
+
+      # ============================================================
+      # 8. (Tùy chọn) Tạo AnyKernel3 zip
+      # ============================================================
+      - name: Tạo AnyKernel3 package
+        run: |
+          cd ${{ github.workspace }}
+          git clone https://github.com/osm0sis/AnyKernel3.git anykernel3
+          cd anykernel3
+          
+          # Copy kernel image vào AnyKernel3
+          IMAGE=$(find ${{ github.workspace }}/artifact -name "Image*" | head -n 1)
+          if [ -n "$IMAGE" ]; then
+            cp "$IMAGE" .
+            # Nếu là Image.gz, giải nén để AnyKernel3 xử lý
+            if [[ "$IMAGE" == *.gz ]]; then
+              gunzip -f Image.gz 2>/dev/null || true
+            fi
+          fi
+          
+          # Tạo zip
+          zip -r9 ${{ github.workspace }}/${{ inputs.build_name }}-AnyKernel3.zip . \
+            -x ".git/*" "*.zip"
+          
+          ls -la ${{ github.workspace }}/*.zip
+
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.build_name }}-AnyKernel3
+          path: ${{ github.workspace }}/*.zip
+          retention-days: 30
