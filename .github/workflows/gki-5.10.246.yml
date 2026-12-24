@@ -11,17 +11,10 @@ on:
         description: 'Nhánh SUSFS4KSU'
         required: false
         default: 'gki-android12-5.10'
-      sukisu_ref:
-        description: 'Commit/tag SukiSU (để trống = mới nhất)'
-        required: false
-        default: ''
 
 env:
-  KERNEL_VERSION: "5.10.246"
   ANDROID_VERSION: "android12"
   ARCH: arm64
-  KBUILD_BUILD_USER: "kwanlavi"
-  KBUILD_BUILD_HOST: "builtin"
 
 jobs:
   build:
@@ -53,7 +46,7 @@ jobs:
 
       # ============================================================
       # 1. Đồng bộ mã nguồn kernel GKI Android 12 5.10.246
-      #    修正: nhánh đúng là android12-5.10-2025-12
+      #    Nhánh đúng: android12-5.10-2025-12 (kernel 5.10.246)
       # ============================================================
       - name: Sync kernel source (android12-5.10.246)
         run: |
@@ -66,21 +59,12 @@ jobs:
 
       # ============================================================
       # 2. SukiSU (tích hợp KernelSU fork)
-      #    Theo tài liệu chính thức: dùng script setup.sh
+      #    Dùng setup.sh chính thức, tham số main (GKI)
       # ============================================================
       - name: Tích hợp SukiSU
         run: |
           cd ${{ github.workspace }}/kernel/common
-          
-          # SukiSU cung cấp script setup chính thức
-          curl -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/branch/main/kernel/setup.sh" | bash -s builtin-new
-          
-          # Nếu cần checkout commit cụ thể
-          if [ -n "${{ inputs.sukisu_ref }}" ]; then
-            cd drivers/kernelsu && git checkout ${{ inputs.sukisu_ref }} && cd ../..
-          fi
-          
-          # Xác nhận SukiSU đã được tích hợp
+          curl -LSs "https://raw.githubusercontent.com/ShirkNeko/SukiSU-Ultra/main/kernel/setup.sh" | bash -s main
           ls -la drivers/kernelsu/ 2>/dev/null || echo "KernelSU directory created"
 
       # ============================================================
@@ -89,11 +73,8 @@ jobs:
       - name: Patch SUSFS
         run: |
           cd ${{ github.workspace }}/kernel/common
-          
-          # Clone SUSFS4KSU
           git clone https://gitlab.com/simonpunk/susfs4ksu.git -b ${{ inputs.susfs_branch }} /tmp/susfs4ksu
           
-          # Áp dụng patch SUSFS (inline hooks)
           SUSFS_PATCH_DIR="/tmp/susfs4ksu/kernel_patches"
           if [ -d "$SUSFS_PATCH_DIR" ]; then
             for patch in $SUSFS_PATCH_DIR/*.patch; do
@@ -102,32 +83,25 @@ jobs:
             done
           fi
           
-          # Copy các file cần thiết từ susfs4ksu
           cp -r /tmp/susfs4ksu/kernel/susfs* fs/ 2>/dev/null || true
           cp -r /tmp/susfs4ksu/kernel/include/linux/susfs* include/linux/ 2>/dev/null || true
 
       # ============================================================
       # 4. NoMount (tích hợp built-in)
-      #    Theo tài liệu chính thức: dùng setup.sh
       # ============================================================
       - name: Tích hợp NoMount
         run: |
           cd ${{ github.workspace }}/kernel/common
-          
-          # NoMount setup script chính thức
-          curl -LSs https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
-          
-          # Bật NoMount trong defconfig
+          curl https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh | bash -s dev
           echo "CONFIG_NOMOUNT=y" >> arch/arm64/configs/gki_defconfig
 
       # ============================================================
-      # 5. Cấu hình (defconfig, xử lý dirty, version string)
+      # 5. Cấu hình kernel
       # ============================================================
       - name: Cấu hình kernel
         run: |
           cd ${{ github.workspace }}/kernel/common
           
-          # --- Bật các config cần thiết ---
           cat >> arch/arm64/configs/gki_defconfig << 'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
@@ -141,31 +115,20 @@ jobs:
           CONFIG_NOMOUNT=y
           EOF
           
-          # --- Xử lý hậu tố maybe-dirty ---
-          # Tạo .scmversion để ngăn localversion tự động thêm -dirty
+          # Xử lý hậu tố maybe-dirty
           touch .scmversion
-          
-          # Patch scripts/setlocalversion để loại bỏ hoàn toàn -dirty
           if [ -f scripts/setlocalversion ]; then
             sed -i "s/printf '%s' -dirty/printf '%s' ''/g" scripts/setlocalversion
             sed -i "s/printf '%s' '-dirty'/printf '%s' ''/g" scripts/setlocalversion
           fi
           
-          # --- Đặt phiên bản kernel: v3.0.0-tama@builtin ---
-          # Ghi đè LOCALVERSION trong Makefile
+          # Đặt phiên bản kernel: v3.0.0-tama@builtin
           sed -i 's/^EXTRAVERSION =.*/EXTRAVERSION = -tama/' Makefile
-          
-          # Ghi đè hoàn toàn chuỗi version thông qua setlocalversion
           cat >> scripts/setlocalversion << 'EOF'
-          # --- Custom version string override ---
           echo "v3.0.0-tama@builtin"
           exit 0
           EOF
-          
           chmod +x scripts/setlocalversion
-          
-          echo "=== Kiểm tra version string ==="
-          cat scripts/setlocalversion | tail -5
 
       # ============================================================
       # 6. Build kernel
@@ -173,33 +136,55 @@ jobs:
       - name: Build kernel
         run: |
           cd ${{ github.workspace }}/kernel
-          
           LTO=thin BUILD_CONFIG=common/build.config.gki.aarch64 \
             build/build.sh 2>&1 | tee build.log
           
-          echo "=== Build hoàn tất ==="
-          ls -la out/android12-5.10/dist/ 2>/dev/null || \
-          ls -la out/ 2>/dev/null || true
+          echo "=== Kiểm tra cấu trúc thư mục out ==="
+          find out -maxdepth 4 -type f \( -name "Image" -o -name "Image.gz" -o -name "Image.lz4" \) 2>/dev/null || true
+          echo "=== Danh sách thư mục dist ==="
+          ls -la out/android12-5.10/dist/ 2>/dev/null || echo "dist directory not found"
 
       # ============================================================
-      # 7. Đóng gói artifact
+      # 7. Tìm và đóng gói kernel image (ĐÃ SỬA)
       # ============================================================
       - name: Tìm và đóng gói kernel image
         run: |
           cd ${{ github.workspace }}/kernel
           
-          IMAGE=$(find out -name "Image" -o -name "Image.gz" 2>/dev/null | head -n 1)
+          # Ưu tiên thư mục dist chính thức của build.sh
+          DIST_DIR=$(find out -type d -name "dist" 2>/dev/null | head -n 1)
+          echo "DIST_DIR: $DIST_DIR"
+          
+          IMAGE=""
+          if [ -n "$DIST_DIR" ] && [ -d "$DIST_DIR" ]; then
+            echo "=== Nội dung thư mục dist ==="
+            ls -la "$DIST_DIR"
+            # Tìm Image, Image.gz, Image.lz4 trong dist
+            IMAGE=$(find "$DIST_DIR" -maxdepth 1 -type f \( -name "Image" -o -name "Image.gz" -o -name "Image.lz4" \) 2>/dev/null | head -n 1)
+          fi
+          
+          # Fallback: tìm trong toàn bộ out
           if [ -z "$IMAGE" ]; then
-            echo "Không tìm thấy kernel image!"
-            find out -type f -name "*.img" -o -name "Image*" 2>/dev/null | head -20
+            echo "Không tìm thấy trong dist, tìm trong out..."
+            IMAGE=$(find out -type f \( -name "Image" -o -name "Image.gz" -o -name "Image.lz4" \) 2>/dev/null | head -n 1)
+          fi
+          
+          if [ -z "$IMAGE" ]; then
+            echo "=== KHÔNG TÌM THẤY KERNEL IMAGE ==="
+            echo "=== Liệt kê tất cả file .img và Image* trong out ==="
+            find out -type f \( -name "*.img" -o -name "Image*" \) 2>/dev/null | head -50
             exit 1
           fi
           
-          echo "Kernel image: $IMAGE"
+          echo "Kernel image tìm thấy: $IMAGE"
           mkdir -p ${{ github.workspace }}/artifact
           cp "$IMAGE" ${{ github.workspace }}/artifact/
           
+          # Copy thêm dtbo nếu có
           find out -name "dtbo.img" -exec cp {} ${{ github.workspace }}/artifact/ \; 2>/dev/null || true
+          
+          echo "=== Artifact contents ==="
+          ls -la ${{ github.workspace }}/artifact/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -209,7 +194,7 @@ jobs:
           retention-days: 30
 
       # ============================================================
-      # 8. (Tùy chọn) Tạo AnyKernel3 zip
+      # 8. Tạo AnyKernel3 package
       # ============================================================
       - name: Tạo AnyKernel3 package
         run: |
@@ -217,11 +202,14 @@ jobs:
           git clone https://github.com/osm0sis/AnyKernel3.git anykernel3
           cd anykernel3
           
-          IMAGE=$(find ${{ github.workspace }}/artifact -name "Image*" | head -n 1)
+          IMAGE=$(find ${{ github.workspace }}/artifact -type f \( -name "Image" -o -name "Image.gz" -o -name "Image.lz4" \) | head -n 1)
           if [ -n "$IMAGE" ]; then
             cp "$IMAGE" .
             if [[ "$IMAGE" == *.gz ]]; then
               gunzip -f Image.gz 2>/dev/null || true
+            fi
+            if [[ "$IMAGE" == *.lz4 ]]; then
+              lz4 -d Image.lz4 Image 2>/dev/null || true
             fi
           fi
           
