@@ -1,0 +1,171 @@
+name: Build GKI a12-5.10.246 (SukiSU Nova + SUSFS 2.4.0 + NoMount)
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Branch/tag nguồn kernel GKI 5.10.246"
+        required: true
+        default: "android12-5.10.246"
+      susfs_branch:
+        description: "Nhánh SUSFS v2.4.0 tương thích android12-5.10"
+        required: true
+        default: "gki-android12-5.10"
+
+permissions:
+  contents: write
+
+env:
+  ARCH: arm64
+  SUBARCH: arm64
+  KERNEL_SUFFIX: kwanlavi
+  KERNEL_BUILD_USER: tama2410
+  KERNEL_BUILD_HOST: builtin
+  CCACHE_DIR: /tmp/ccache
+  OUT_DIR: out
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies & ccache
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git kmod \
+            libelf-dev libssl-dev lld llvm ninja-build python3 rsync unzip zip zstd
+          ccache -M 10G
+
+      - name: Clone kernel source (android12-5.10.246)
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_branch }}" \
+            https://android.googlesource.com/kernel/common.git kernel_src
+
+      - name: Setup SukiSU Nova (KernelSU hook)
+        run: |
+          cd kernel_src
+          curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s main
+
+      - name: Fetch & apply SUSFS v2.4.0 patches
+        run: |
+          git clone --depth=1 --branch "${{ inputs.susfs_branch }}" \
+            https://github.com/simonsmh/susfs4ksu.git susfs_src || \
+          git clone --depth=1 https://github.com/WildKernels/kernel_patches.git susfs_src
+
+          cd kernel_src
+          # Áp dụng patch SUSFS v2.4.0 (kiểm tra đường dẫn file patch thực tế của repo bạn)
+          for p in ../susfs_src/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch \
+                   ../susfs_src/kernel_patches/fs/susfs.c; do
+            if [ -f "$p" ] && [[ "$p" == *.patch ]]; then
+              patch -p1 --forward < "$p"
+            fi
+          done
+
+      - name: Apply NoMount patch (if present in repo)
+        run: |
+          if [ -d patches/nomount ]; then
+            cd kernel_src
+            for p in ../patches/nomount/*.patch; do
+              [ -f "$p" ] && patch -p1 --forward < "$p"
+            done
+          fi
+
+      - name: Set kernel version suffix (kwanlavi) & full version (tama2410@builtin)
+        run: |
+          cd kernel_src
+
+          # 1. Thay hậu tố <id> -> kwanlavi (vd: 5.10.246-android12-8-<id>-4k => 5.10.246-android12-8-kwanlavi-4k)
+          if [ -f scripts/setlocalversion ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("scripts/setlocalversion")
+          txt = p.read_text(encoding="utf-8")
+          # Loại bỏ auto-append git hash/dirty nếu có, ép hậu tố kwanlavi
+          marker = "\n# kwanlavi-override\n"
+          if marker not in txt:
+              txt += marker + 'printf -- "-kwanlavi"\n'
+              p.write_text(txt, encoding="utf-8")
+          PY
+          fi
+          echo "-kwanlavi" > localversion
+          # Nếu defconfig có CONFIG_LOCALVERSION="-android12-8-..." thì chuẩn hóa hậu tố giữa
+          find arch/arm64/configs -name "*gki*defconfig" -o -name "gki_defconfig" | while read -r cfg; do
+            sed -i -E 's/(CONFIG_LOCALVERSION="[^"]*-)[A-Za-z0-9._-]+(")/\1kwanlavi\2/g' "$cfg" || true
+          done
+
+          # 2. Thay full version string: <ver>-<id>@builtin -> <ver>-tama2410@builtin
+          if [ -f scripts/mkcompile_h ]; then
+            python3 - <<'PY'
+          from pathlib import Path
+          p = Path("scripts/mkcompile_h")
+          txt = p.read_text(encoding="utf-8")
+          # Ép LINUX_COMPILE_BY / LINUX_COMPILE_HOST thành tama2410@builtin
+          txt = txt.replace('LINUX_COMPILE_BY="`echo $LINUX_COMPILE_BY | $UTS_TRUNCATE`"', 'LINUX_COMPILE_BY="tama2410"')
+          txt = txt.replace('LINUX_COMPILE_HOST="builtin"', 'LINUX_COMPILE_HOST="builtin"')
+          # Phòng trường hợp UTS_VERSION hoặc comment nhúng chuỗi cũ
+          p.write_text(txt, encoding="utf-8")
+          PY
+          fi
+
+      - name: Configure defconfig (GKI + SUSFS + NoMount + SukiSU)
+        run: |
+          cd kernel_src
+          export KBUILD_BUILD_USER="${KERNEL_BUILD_USER}"
+          export KBUILD_BUILD_HOST="${KERNEL_BUILD_HOST}"
+
+          make -j"$(nproc)" O="${OUT_DIR}" gki_defconfig
+          ./scripts/config --file "${OUT_DIR}/.config" \
+            -e CONFIG_KSU \
+            -e CONFIG_KSU_SUSFS \
+            -e CONFIG_NOMOUNT \
+            -d CONFIG_LOCALVERSION_AUTO
+
+          make -j"$(nproc)" O="${OUT_DIR}" olddefconfig
+
+      - name: Build Image.lz4 / Image
+        run: |
+          cd kernel_src
+          export KBUILD_BUILD_USER="${KERNEL_BUILD_USER}"
+          export KBUILD_BUILD_HOST="${KERNEL_BUILD_HOST}"
+          export KCFLAGS="-Wno-error"
+
+          # Dùng ccache bọc compiler nếu có Clang/LLVM prebuilt
+          if command -v clang >/dev/null 2>&1; then
+            CC_CMD="ccache clang"
+          else
+            CC_CMD="ccache gcc"
+          fi
+
+          make -j"$(nproc)" O="${OUT_DIR}" \
+            CC="${CC_CMD}" \
+            LLVM=1 LLVM_IAS=1 \
+            Image Image.lz4
+
+          # Kiểm tra chuỗi version sau khi build
+          strings "${OUT_DIR}/arch/arm64/boot/Image" | grep -E "5\.10\.246|tama2410|kwanlavi" | head -n 20 || true
+
+      - name: Pack into AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/.github
+
+          if [ -f "kernel_src/${OUT_DIR}/arch/arm64/boot/Image.lz4" ]; then
+            cp "kernel_src/${OUT_DIR}/arch/arm64/boot/Image.lz4" ak3/Image.lz4
+          else
+            cp "kernel_src/${OUT_DIR}/arch/arm64/boot/Image" ak3/Image
+          fi
+
+          sed -i 's/do.devicecheck=.*/do.devicecheck=0/' ak3/anykernel.sh
+          sed -i 's/kernel.string=.*/kernel.string=SukiSU-Nova-kwanlavi/' ak3/anykernel.sh
+
+          cd ak3
+          zip -r9 "../AnyKernel3-a12-5.10.246-kwanlavi.zip" . -x "*.git*"
+
+      - name: Upload AnyKernel3 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-a12-5.10.246-kwanlavi
+          path: AnyKernel3-a12-5.10.246-kwanlavi.zip
