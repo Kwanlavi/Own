@@ -64,35 +64,18 @@ jobs:
               print("LỖI: Không tìm thấy selinux_hide.c!")
               sys.exit(1)
           content = open(hide_file).read()
-          # 1. avd.seqno = 1 (theo commit 8ab6aa0 cho kernel < 6.10)
+          # Chỉ vá avd.seqno = 1; sequence/policyload đã được SukiSU-Nova xử lý sẵn
           if 'avd.seqno = 1;' not in content:
               old = 'security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);'
               if old not in content:
                   print("LỖI: không tìm thấy chuỗi chèn avd.seqno")
                   sys.exit(1)
               content = content.replace(old, old + '\n    avd.seqno = 1;')
-          # 2. sequence/policyload cho kernel < 6.10
-          if 'new_status->sequence = 0;' not in content:
-              old = 'new_status->sequence = 4;\n        new_status->policyload = 1;'
-              if old not in content:
-                  print("LỖI: không tìm thấy chuỗi chèn sequence/policyload")
-                  sys.exit(1)
-              content = content.replace(
-                  old,
-                  '#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)\n'
-                  '        new_status->sequence = 4;\n'
-                  '        new_status->policyload = 1;\n'
-                  '#else\n'
-                  '        new_status->sequence = 0;\n'
-                  '        new_status->policyload = 0;\n'
-                  '#endif'
-              )
           open(hide_file, 'w').write(content)
           print("Đã vá selinux_hide.c thành công.")
           EOF
           grep -q 'avd.seqno = 1;' KernelSU/kernel/feature/selinux_hide.c
-          grep -q 'new_status->sequence = 0;' KernelSU/kernel/feature/selinux_hide.c
-          echo "SELINUX_HIDE_PATCH=avd.seqno=1,sequence=0" >> ../versions.txt
+          echo "SELINUX_HIDE_PATCH=avd.seqno=1" >> ../versions.txt
 
       - name: Patch SUSFS 2.4.0
         run: |
@@ -170,7 +153,6 @@ jobs:
         run: |
           set -euo pipefail
           grep -q 'avd.seqno = 1;' kernel/KernelSU/kernel/feature/selinux_hide.c
-          grep -q 'new_status->sequence = 0;' kernel/KernelSU/kernel/feature/selinux_hide.c
           grep -q 'hide_dirty_sepolicy_marks' kernel/common/security/selinux/selinuxfs.c
           grep -q 'SUSFS_VERSION' kernel/common/include/linux/susfs.h
           echo "Tất cả patch đã áp dụng thành công."
