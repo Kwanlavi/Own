@@ -1,0 +1,212 @@
+name: GKI 6.6.118 SukiSU Nova 3.0.0 V4
+
+on:
+  workflow_dispatch:
+    inputs:
+      susfs_ref:
+        description: "Nhánh/commit/tag susfs4ksu"
+        default: gki-android15-6.6
+      nomount_ref:
+        description: "Tag/nhánh NoMount"
+        default: v2.4.0
+      susfs_patch_file:
+        description: "File patch trong kernel_patches"
+        default: 50_add_susfs_in_gki-android15-6.6.patch
+      enable_detector_guard:
+        description: "Bật vá selinux_hide.c & kiểm tra selinuxfs.c"
+        type: boolean
+        default: true
+      enable_selinuxfs_mask:
+        description: "Bật mask selinuxfs.c (mặc định tắt để tránh lỗi ADB/boot)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: gki-6.6.118-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      SUSFS_PATCH_FILE: ${{ inputs.susfs_patch_file }}
+      ENABLE_DETECTOR_GUARD: ${{ inputs.enable_detector_guard }}
+      ENABLE_SELINUXFS_MASK: ${{ inputs.enable_selinuxfs_mask }}
+      KSU_VERSION_FULL: 3.0.0-tama2410@builtin
+      KERNEL_TAG: kwanlavi
+
+    steps:
+      - name: Dọn đĩa và cài công cụ
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            repo zip patch curl git ca-certificates python3 python-is-python3
+
+      - name: Tải source GKI (6.6.118)
+        run: |
+          set -euo pipefail
+          mkdir -p kernel && cd kernel
+          B=common-android15-6.6-2026-01
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$B" --depth=1
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android15-6.6-2026-01" | grep -q .; then
+            sed -i 's#"android15-6.6-2026-01"#"deprecated/android15-6.6-2026-01"#g' .repo/manifests/default.xml
+          fi
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle
+          grep -qx 'SUBLEVEL = 118' common/Makefile
+
+      - name: SukiSU Nova (builtin)
+        run: |
+          set -euo pipefail
+          cd kernel
+          git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          ln -sfn ../../KernelSU/kernel common/drivers/kernelsu
+          grep -qxF 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
+          grep -qxF 'source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+
+          COUNT=$(git -C KernelSU rev-list --count HEAD)
+          VER=$((30000 + COUNT - 4001))
+          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" KernelSU/kernel/Makefile
+          echo "KSU $VER ($SHA)" | tee ../versions.txt
+
+      - name: Patch SUSFS & kiểm tra .rej
+        run: |
+          set -euo pipefail
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          git -C susfs4ksu checkout "$SUSFS_REF"
+
+          P="$PWD/susfs4ksu/kernel_patches"
+          PATCH_PATH="$P/$SUSFS_PATCH_FILE"
+          test -f "$PATCH_PATH"
+
+          cp -r "$P/fs/." kernel/common/fs/
+          cp -r "$P/include/linux/." kernel/common/include/linux/
+
+          (
+            cd kernel/common
+            patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
+          )
+          test -z "$(find kernel/common -name '*.rej' -print -quit)"
+          grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
+
+      - name: Vá selinux_hide.c & kiểm tra selinuxfs.c
+        if: env.ENABLE_DETECTOR_GUARD == 'true'
+        run: |
+          set -euo pipefail
+          python3 - << 'PY'
+          import os, re, sys
+
+          hide_file = "kernel/KernelSU/kernel/feature/selinux_hide.c"
+          if os.path.exists(hide_file):
+              with open(hide_file, "r", encoding="utf-8") as f:
+                  c = f.read()
+              target = "security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);"
+              if target in c and "avd.seqno = 1;" not in c:
+                  c = c.replace(target, target + "\n    avd.seqno = 1;", 1)
+              c = re.sub(r"\bavd\.seqno\s*=\s*\d+;", "avd.seqno = 1;", c)
+              old_block = "new_status->sequence = 4;\n        new_status->policyload = 1;"
+              if old_block in c and "LINUX_VERSION_CODE" not in c:
+                  guard = (
+                      "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)\n"
+                      "        new_status->sequence = 4;\n"
+                      "        new_status->policyload = 1;\n"
+                      "#else\n"
+                      "        new_status->sequence = 0;\n"
+                      "        new_status->policyload = 0;\n"
+                      "#endif"
+                  )
+                  c = c.replace(old_block, guard, 1)
+              with open(hide_file, "w", encoding="utf-8") as f:
+                  f.write(c)
+
+          selinuxfs = "kernel/common/security/selinux/selinuxfs.c"
+          with open(selinuxfs, "r", encoding="utf-8") as f:
+              s = f.read()
+          candidates = sorted(set(m.group(0) for m in re.finditer(r"(?:susfs_)?sel_write_[a-zA-Z0-9_]+", s)))
+          print("INFO: selinuxfs write candidates:", candidates[:15])
+
+          if os.environ.get("ENABLE_SELINUXFS_MASK") == "true" and "FORCE_AVD_SEQNO_FIX" not in s:
+              pattern = re.compile(
+                  r"(static\s+ssize_t\s+(?:susfs_)?sel_write_access\s*\([^)]*\)\s*\{.*?)(\n\treturn\s+length;)",
+                  re.DOTALL,
+              )
+              m = pattern.search(s)
+              if not m:
+                  print("ERROR: sel_write_access pattern not matched", file=sys.stderr)
+                  sys.exit(1)
+              hook = "\n\t/* FORCE_AVD_SEQNO_FIX: scoped guard */\n\tif (current_uid().val >= 10000) {\n\t\tavd.seqno = 1;\n\t}\n"
+              s = s[:m.start(2)] + hook + s[m.end(2):]
+              with open(selinuxfs, "w", encoding="utf-8") as f:
+                  f.write(s)
+          PY
+
+      - name: Thêm NoMount (built-in)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount nomount
+          mkdir -p kernel/common/fs/nomount
+          cp -r nomount/kernel/src/. kernel/common/fs/nomount/
+
+          N=$(git -C nomount rev-list --count HEAD)
+          grep -q 'NOMOUNT_COMMIT_COUNT' kernel/common/fs/nomount/Makefile || \
+            echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
+          grep -qxF 'obj-$(CONFIG_NOMOUNT) += nomount/' kernel/common/fs/Makefile || \
+            echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
+          grep -qxF 'source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig || \
+            sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
+          echo "NoMount $NOMOUNT_REF ($N)" >> versions.txt
+
+      - name: Cấu hình defconfig & Bazel
+        run: |
+          set -euo pipefail
+          cd kernel/common
+          for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_NOMOUNT=y; do
+            grep -qxF "$cfg" arch/arm64/configs/gki_defconfig || echo "$cfg" >> arch/arm64/configs/gki_defconfig
+          done
+          sed -i 's/check_defconfig//' build.config.gki
+          rm -f android/abi_gki_protected_exports_*
+          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          cd kernel
+          grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
+          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+
+      - name: Đóng gói AnyKernel3
+        run: |
+          set -euo pipefail
+          grep -a -m1 'Linux version 6.6.118' dist/Image
+          grep -aq "6.6.118-android15-8-${KERNEL_TAG}-4k" dist/Image
+
+          git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
+          cp dist/Image ak3/
+          cp versions.txt ak3/
+          rm -rf ak3/.git
+
+          mkdir -p out
+          (cd ak3 && zip -r9 "../out/AK3-android15-6.6.118-SukiSUNova-SUSFS-NoMount.zip" .)
+          cp versions.txt out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-6.6.118
+          path: out/
+
+      - name: Lưu lỗi patch khi fail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: |
+            kernel/common/**/*.rej
+            versions.txt
+          if-no-files-found: ignore
