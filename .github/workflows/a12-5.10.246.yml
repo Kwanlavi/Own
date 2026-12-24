@@ -41,8 +41,20 @@ jobs:
 
       - name: Clone kernel source (android12-5.10.246)
         run: |
-          git clone --depth=1 --branch "${{ inputs.kernel_branch }}" \
-            https://android.googlesource.com/kernel/common.git kernel_src
+          BRANCH="${{ inputs.kernel_branch }}"
+          REPO="https://android.googlesource.com/kernel/common.git"
+
+          # Thử đúng branch/tag người dùng nhập; nếu không có thì thử nhánh LTS android12-5.10
+          if git ls-remote --exit-code --heads "$REPO" "refs/heads/$BRANCH" >/dev/null 2>&1 || \
+             git ls-remote --exit-code --tags "$REPO" "refs/tags/$BRANCH" >/dev/null 2>&1; then
+            git clone --depth=1 --branch "$BRANCH" "$REPO" kernel_src
+          else
+            echo "Branch/tag $BRANCH not found, checking android12-5.10 LTS branches..."
+            git ls-remote --heads "$REPO" | grep -E "android12-5\.10" | head -n 20
+            FALLBACK_BRANCH="android12-5.10-lts"
+            git clone --depth=1 --branch "$FALLBACK_BRANCH" "$REPO" kernel_src
+          fi
+
 
       - name: Setup SukiSU Nova (KernelSU hook)
         run: |
