@@ -1,4 +1,4 @@
-name: GKI 6.6.118 SukiSU Nova 3.0.0 V2
+name: GKI 6.6.118 SukiSU Nova 3.0.0 V3
 
 on:
   workflow_dispatch:
@@ -69,7 +69,6 @@ jobs:
               with open(hide_file, 'r') as f:
                   c = f.read()
 
-              # Buộc avd.seqno = 1 ngay sau khi tính avd
               if 'avd.seqno = 1;' not in c:
                   c = c.replace(
                       'security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);',
@@ -78,7 +77,6 @@ jobs:
               else:
                   c = re.sub(r'avd\.seqno\s*=\s*\d+;', 'avd.seqno = 1;', c)
 
-              # Đảm bảo sequence=0, policyload=0 cho kernel < 6.10
               if 'new_status->sequence = 0;' not in c:
                   c = c.replace(
                       'new_status->sequence = 4;\n        new_status->policyload = 1;',
@@ -91,34 +89,41 @@ jobs:
           else:
               print("LỖI: Không tìm thấy selinux_hide.c!")
 
-          # 2. Vá selinuxfs.c (chèn đúng vị trí trước scnprintf trong susfs_sel_write_access)
+          # 2. Vá trực tiếp selinuxfs.c
           selinuxfs = 'common/security/selinux/selinuxfs.c'
-          if os.path.exists(selinuxfs):
-              with open(selinuxfs, 'r') as f:
-                  s = f.read()
-
-              if 'DirtySepolicy mask' not in s:
-                  # Tìm vị trí hàm susfs_sel_write_access để chèn trước lệnh scnprintf
-                  pattern = r'(susfs_sel_write_access\([^)]*\)\s*\{.*?)(length\s*=\s*scnprintf\(buf,)'
-                  replacement = r'''\1
-                  /* DirtySepolicy mask: force allowed=0 for probe pairs */
-                  if (current_uid().val >= 10000) {
-                      if ((strcmp(scon, "u:r:shell:s0") == 0 && strcmp(tcon, "u:r:su:s0") == 0) ||
-                          (strcmp(scon, "u:r:kernel:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
-                          (strcmp(scon, "u:r:zygote:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
-                          (strcmp(scon, "u:r:untrusted_app:s0") == 0 && strcmp(tcon, "u:r:ksu:s0") == 0)) {
-                          avd.allowed = 0;
-                      }
-                  }
-                  \2'''
-                  s = re.sub(pattern, replacement, s, count=1, flags=re.DOTALL)
-                  with open(selinuxfs, 'w') as f:
-                      f.write(s)
-                  print("Đã vá DirtySepolicy vào selinuxfs.c.")
-              else:
-                  print("DirtySepolicy mask đã tồn tại trong selinuxfs.c.")
-          else:
+          if not os.path.exists(selinuxfs):
               print("LỖI: Không tìm thấy selinuxfs.c!")
+              exit(1)
+
+          with open(selinuxfs, 'r') as f:
+              s = f.read()
+
+          if 'FORCE_AVD_SEQNO_FIX' not in s:
+              pattern = r'(static\s+ssize_t\s+(?:susfs_)?sel_write_access\([^)]*\)\s*\{.*?)(length\s*=\s*scnprintf\(buf,)'
+              replacement = r'''\1
+              /* FORCE_AVD_SEQNO_FIX: Force seqno=1 and mask dirty rules for app UID */
+              if (current_uid().val >= 10000) {
+                  avd.seqno = 1;
+                  if ((strcmp(scon, "u:r:shell:s0") == 0 && strcmp(tcon, "u:r:su:s0") == 0) ||
+                      (strcmp(scon, "u:r:kernel:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
+                      (strcmp(scon, "u:r:zygote:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
+                      (strcmp(scon, "u:r:untrusted_app:s0") == 0 && strcmp(tcon, "u:r:ksu:s0") == 0)) {
+                      avd.allowed = 0;
+                  }
+              }
+              \2'''
+              s_new, count = re.subn(pattern, replacement, s, count=1, flags=re.DOTALL)
+              if count == 0:
+                  print("LỖI: Không tìm thấy hàm sel_write_access hoặc scnprintf trong selinuxfs.c!")
+                  for line in s.splitlines():
+                      if 'write_access' in line or 'scnprintf' in line:
+                          print("DEBUG:", line.strip())
+                  exit(1)
+              with open(selinuxfs, 'w') as f:
+                  f.write(s_new)
+              print("Đã vá trực tiếp selinuxfs.c thành công (FORCE_AVD_SEQNO_FIX).")
+          else:
+              print("Patch FORCE_AVD_SEQNO_FIX đã tồn tại.")
           EOF
 
       - name: Thêm NoMount (built-in)
