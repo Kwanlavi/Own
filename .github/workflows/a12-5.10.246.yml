@@ -11,10 +11,18 @@ on:
         description: "Nhánh/tag SUSFS v2.4.0"
         required: true
         default: "gki-android12-5.10"
-      clang_url:
-        description: "URL tarball AOSP Clang prebuilt (r416183b / r450784d)"
+      clang_branch:
+        description: "Branch/tag repo AOSP clang prebuilt"
         required: true
-        default: "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r450784d.tar.gz"
+        default: "main"
+      clang_dir_name:
+        description: "Thư mục clang ưu tiên (vd: clang-r450784d hoặc clang-r416183b)"
+        required: true
+        default: "clang-r450784d"
+      clang_mirror_url:
+        description: "URL tarball dự phòng nếu clone AOSP thất bại"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -26,7 +34,7 @@ env:
   KBUILD_BUILD_USER: tama2410
   KBUILD_BUILD_HOST: builtin
   OUT_DIR: out
-  CLANG_DIR: /tmp/clang
+  CLANG_ROOT: /tmp/clang
 
 jobs:
   build:
@@ -44,11 +52,36 @@ jobs:
 
       - name: Setup AOSP Clang prebuilt
         run: |
-          mkdir -p "${CLANG_DIR}"
-          curl -fL "${{ inputs.clang_url }}" -o /tmp/clang.tar.gz
-          tar -xzf /tmp/clang.tar.gz -C "${CLANG_DIR}"
-          echo "${CLANG_DIR}/bin" >> "$GITHUB_PATH"
-          "${CLANG_DIR}/bin/clang" --version
+          rm -rf "${CLANG_ROOT}"
+          mkdir -p "${CLANG_ROOT}/current"
+
+          if git clone --depth=1 --branch "${{ inputs.clang_branch }}" \
+               https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 \
+               "${CLANG_ROOT}/repo"; then
+            PICKED=""
+            for cand in "${{ inputs.clang_dir_name }}" clang-r450784d clang-r416183b; do
+              if [ -x "${CLANG_ROOT}/repo/${cand}/bin/clang" ]; then
+                PICKED="${CLANG_ROOT}/repo/${cand}"
+                break
+              fi
+            done
+            if [ -z "$PICKED" ]; then
+              PICKED="$(find "${CLANG_ROOT}/repo" -maxdepth 2 -type f -path '*/bin/clang' | sort | tail -n 1 | xargs -r dirname | xargs -r dirname)"
+            fi
+            test -n "$PICKED" && test -x "$PICKED/bin/clang"
+            ln -sfn "$PICKED" "${CLANG_ROOT}/current"
+          else
+            test -n "${{ inputs.clang_mirror_url }}"
+            curl -fL "${{ inputs.clang_mirror_url }}" -o /tmp/clang.tar.gz
+            tar -xf /tmp/clang.tar.gz -C "${CLANG_ROOT}/current" --strip-components=1 2>/dev/null || \
+              tar -xf /tmp/clang.tar.gz -C "${CLANG_ROOT}/current"
+          fi
+
+          CLANG_BIN="${CLANG_ROOT}/current/bin"
+          test -x "${CLANG_BIN}/clang"
+          echo "CLANG_BIN=${CLANG_BIN}" >> "$GITHUB_ENV"
+          echo "${CLANG_BIN}" >> "$GITHUB_PATH"
+          "${CLANG_BIN}/clang" --version
 
       - name: Clone kernel source
         run: |
@@ -114,7 +147,7 @@ jobs:
       - name: Configure defconfig (non-interactive)
         run: |
           cd kernel_src
-          export PATH="${CLANG_DIR}/bin:$PATH"
+          export PATH="${CLANG_BIN}:$PATH"
           MAKE_ARGS=(
             -j"$(nproc)"
             O="${OUT_DIR}"
@@ -134,7 +167,7 @@ jobs:
       - name: Build Image & Image.lz4
         run: |
           cd kernel_src
-          export PATH="${CLANG_DIR}/bin:$PATH"
+          export PATH="${CLANG_BIN}:$PATH"
           set -o pipefail
           make -j"$(nproc)" \
             O="${OUT_DIR}" \
