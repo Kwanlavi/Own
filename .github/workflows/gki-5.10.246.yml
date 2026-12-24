@@ -73,20 +73,19 @@ jobs:
           printf 'CONFIG_KSU=y\nCONFIG_KSU_SUSFS=y\nCONFIG_NOMOUNT=y\n' >> arch/arm64/configs/gki_defconfig
           sed -i 's/check_defconfig//' build.config.gki
           rm -f android/abi_gki_protected_exports_*
-          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
 
-      - name: Build
+      - name: Build (dùng build.sh cho Android 12 / 5.10)
         run: |
           cd kernel
           grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i 's/maybe-dirty/kwanlavi/g'
-          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+          BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh -j$(nproc)
 
       - name: Đóng gói AnyKernel3
         run: |
-          grep -a -m1 'Linux version 5.10.246' dist/Image
-          grep -aq '5.10.246-android12' dist/Image
+          grep -a -m1 'Linux version 5.10.246' out/android12-5.10/dist/Image
+          grep -aq '5.10.246-android12' out/android12-5.10/dist/Image
           git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
-          cp dist/Image ak3/
+          cp out/android12-5.10/dist/Image ak3/
           cp versions.txt ak3/
           rm -rf ak3/.git
           mkdir out
