@@ -1,6 +1,5 @@
 name: Build GKI Kernel (a15-6.6.118_r46) with SukiSU-Nova SuSFS NoMount SELinux
 
-
 on:
   workflow_dispatch:
     inputs:
@@ -18,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install dependencies
+      - name: Install dependencies & LLVM/LLD
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -26,7 +25,10 @@ jobs:
             git gnupg gperf imagemagick lib32readline-dev lib32z1-dev libelf-dev \
             liblz4-tool libncurses5-dev libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
             lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev \
-            python3 python-is-python3 cpio kmod
+            python3 python-is-python3 cpio kmod lld llvm clang
+          # Kiểm tra ld.lld
+          ld.lld --version || true
+          clang --version || true
 
       - name: Setup Kernel Source (android15-6.6.118_r46)
         run: |
@@ -40,10 +42,8 @@ jobs:
       - name: Set Kernel Version & Localversion
         run: |
           cd kernel-source
-          # 1. Xóa hậu tố maybe-dirty và thay bằng kwanlavi
           sed -i 's/printf '\''%s'\'' -dirty/printf '\''%s'\'' '\'''\''/g' scripts/setlocalversion
           sed -i 's/echo "\$res"/echo "\$res-kwanlavi"/g' scripts/setlocalversion
-          # 2. Đặt phiên bản đầy đủ v3.0.0-tama@builtin
           export KBUILD_BUILD_VERSION="v3.0.0-tama@builtin"
           echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION" >> $GITHUB_ENV
           export LOCALVERSION="-kwanlavi"
@@ -78,7 +78,6 @@ jobs:
               with open(selinuxfs, 'r') as f:
                   content = f.read()
 
-              # Tìm hàm susfs_sel_write_access và chèn logic mask allowed
               pattern = r'(susfs_sel_write_access\([^)]*\)\s*\{)'
               replacement = r'''\1
               /* DirtySepolicy mask: force allowed=0 for probe pairs */
@@ -108,14 +107,12 @@ jobs:
               with open(selinux_hide, 'r') as f:
                   content = f.read()
 
-              # avd.seqno = 1 trong my_write_access
               content = re.sub(
                   r'length = scnprintf\(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd\.allowed, 0xffffffff, avd\.auditallow, avd\.auditdeny, avd\.seqno, avd\.flags\);',
                   'avd.seqno = 1;\n    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags);',
                   content
               )
 
-              # sequence=0, policyload=0 cho kernel < 6.10
               pattern = r'if \(ksu_late_loaded\) \{.*?new_status->sequence = .*?\n.*?new_status->policyload = .*?\n\s*\}'
               replacement = '''if (ksu_late_loaded) {
               #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
@@ -140,20 +137,22 @@ jobs:
       - name: Configure Kernel
         run: |
           cd kernel-source
-          make ARCH=arm64 CC=clang gki_defconfig
+          # BẮT BUỘC truyền LLVM=1 LLVM_IAS=1 cho cả defconfig và olddefconfig
+          make ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 gki_defconfig
           ./scripts/config --enable CONFIG_KSU
           ./scripts/config --enable CONFIG_KSU_MANUAL_SU
           ./scripts/config --enable CONFIG_KSU_DISABLE_MANAGER
           ./scripts/config --enable CONFIG_KSU_SUSFS
-          ./scripts/config --enable CONFIG_KSU_SUSFS_HIDE_DIRTY_SEPOLICY_MARKS
+          # Bỏ dòng dưới nếu Kconfig không có
+          ./scripts/config --enable CONFIG_KSU_SUSFS_HIDE_DIRTY_SEPOLICY_MARKS || true
           ./scripts/config --enable CONFIG_NOMOUNT
-          make ARCH=arm64 CC=clang olddefconfig
+          make ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 olddefconfig
 
       - name: Build Kernel
         run: |
           cd kernel-source
-          make -j$(nproc) ARCH=arm64 CC=clang \
-            LLVM=1 LLVM_IAS=1 \
+          # Truyền đủ biến môi trường và dùng -j$(nproc)
+          make -j$(nproc) ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
             KBUILD_BUILD_VERSION="${{ env.KBUILD_BUILD_VERSION }}" \
             LOCALVERSION="${{ env.LOCALVERSION }}" \
             Image.gz
