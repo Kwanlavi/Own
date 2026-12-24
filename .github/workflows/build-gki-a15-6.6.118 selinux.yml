@@ -1,5 +1,6 @@
 name: Build GKI Kernel (a15-6.6.118_r46) with SukiSU-Nova SuSFS NoMount SELinux
 
+
 on:
   workflow_dispatch:
     inputs:
@@ -30,7 +31,6 @@ jobs:
       - name: Setup Kernel Source (android15-6.6.118_r46)
         run: |
           echo "=== Cloning kernel source (tag: ${{ inputs.kernel_tag }}) ==="
-          # Sử dụng tag chính xác từ tài liệu AOSP: android15-6.6-2026-01_r46
           git clone --depth=1 -b ${{ inputs.kernel_tag }} \
             https://android.googlesource.com/kernel/common \
             kernel-source
@@ -43,7 +43,7 @@ jobs:
           # 1. Xóa hậu tố maybe-dirty và thay bằng kwanlavi
           sed -i 's/printf '\''%s'\'' -dirty/printf '\''%s'\'' '\'''\''/g' scripts/setlocalversion
           sed -i 's/echo "\$res"/echo "\$res-kwanlavi"/g' scripts/setlocalversion
-          # 2. Đặt phiên bản đầy đủ
+          # 2. Đặt phiên bản đầy đủ v3.0.0-tama@builtin
           export KBUILD_BUILD_VERSION="v3.0.0-tama@builtin"
           echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION" >> $GITHUB_ENV
           export LOCALVERSION="-kwanlavi"
@@ -61,54 +61,80 @@ jobs:
           echo "=== Integrating NoMount built-in ==="
           curl -LSs "https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh" | bash -s dev
 
-      - name: Apply SUSFS & DirtySepolicy Patches
+      - name: Patch DirtySepolicy & avdSeqNo (Fixed)
         run: |
           cd kernel-source
-          echo "=== Applying SUSFS & DirtySepolicy patches ==="
-          # SukiSU-Nova builtin đã tích hợp sẵn SUSFS
-          # Áp dụng thêm hide_dirty_sepolicy_marks.patch cho Duck Detector
-          curl -L -o /tmp/hide_dirty_sepolicy_marks.patch \
-            https://github.com/WildKernels/kernel_patches/raw/main/next/susfs_fix_patches/v2.4.0/hide_dirty_sepolicy_marks.patch
-          patch -p1 --forward < /tmp/hide_dirty_sepolicy_marks.patch || true
-
-      - name: Patch avdSeqNo & policyload (Fix avdSeqNo=6)
-        run: |
-          cd kernel-source
-          echo "=== Patching selinux_hide.c for avdSeqNo ==="
           python3 << 'EOF'
           import re, os
-          file_path = 'kernel/feature/selinux_hide.c'
-          if not os.path.exists(file_path):
-              print(f"Không tìm thấy {file_path}, bỏ qua.")
-              exit(0)
-          with open(file_path, 'r') as f:
-              content = f.read()
 
-          # Đặt avd.seqno cố định cho kernel < 6.10
-          content = re.sub(
-              r'length = scnprintf\(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags\);',
-              'avd.seqno = 0; // Cố định cho kernel < 6.10\n    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags);',
-              content
-          )
+          # ---------- 1. Vá DirtySepolicy trong selinuxfs.c ----------
+          selinuxfs = None
+          for root, dirs, files in os.walk('.'):
+              if 'selinuxfs.c' in files:
+                  selinuxfs = os.path.join(root, 'selinuxfs.c')
+                  break
 
-          # Đặt sequence=0, policyload=0 cho kernel < 6.10
-          pattern = r'if \(ksu_late_loaded\) \{.*?new_status->sequence = .*?\n.*?new_status->policyload = .*?\n\s*\}'
-          replacement = '''if (ksu_late_loaded) {
-              #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
-                  new_status->sequence = 0;
-                  new_status->policyload = 0;
-              #else
+          if selinuxfs:
+              with open(selinuxfs, 'r') as f:
+                  content = f.read()
+
+              # Tìm hàm susfs_sel_write_access và chèn logic mask allowed
+              pattern = r'(susfs_sel_write_access\([^)]*\)\s*\{)'
+              replacement = r'''\1
+              /* DirtySepolicy mask: force allowed=0 for probe pairs */
+              if (current_uid().val >= 10000) {
+                  if ((strcmp(scontext, "u:r:shell:s0") == 0 && strcmp(tcontext, "u:r:su:s0") == 0) ||
+                      (strcmp(scontext, "u:r:kernel:s0") == 0 && strcmp(tcontext, "u:object_r:adb_data_file:s0") == 0) ||
+                      (strcmp(scontext, "u:r:zygote:s0") == 0 && strcmp(tcontext, "u:object_r:adb_data_file:s0") == 0) ||
+                      (strcmp(scontext, "u:r:untrusted_app:s0") == 0 && strcmp(tcontext, "u:r:ksu:s0") == 0)) {
+                      avd.allowed = 0;
+                  }
+              }'''
+              content = re.sub(pattern, replacement, content, count=1)
+              with open(selinuxfs, 'w') as f:
+                  f.write(content)
+              print(f"Patched DirtySepolicy in {selinuxfs}")
+          else:
+              print("WARNING: selinuxfs.c not found")
+
+          # ---------- 2. Vá avdSeqNo trong selinux_hide.c ----------
+          selinux_hide = None
+          for root, dirs, files in os.walk('.'):
+              if 'selinux_hide.c' in files:
+                  selinux_hide = os.path.join(root, 'selinux_hide.c')
+                  break
+
+          if selinux_hide:
+              with open(selinux_hide, 'r') as f:
+                  content = f.read()
+
+              # avd.seqno = 1 trong my_write_access
+              content = re.sub(
+                  r'length = scnprintf\(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd\.allowed, 0xffffffff, avd\.auditallow, avd\.auditdeny, avd\.seqno, avd\.flags\);',
+                  'avd.seqno = 1;\n    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow, avd.auditdeny, avd.seqno, avd.flags);',
+                  content
+              )
+
+              # sequence=0, policyload=0 cho kernel < 6.10
+              pattern = r'if \(ksu_late_loaded\) \{.*?new_status->sequence = .*?\n.*?new_status->policyload = .*?\n\s*\}'
+              replacement = '''if (ksu_late_loaded) {
+              #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 10, 0)
                   new_status->sequence = 4;
                   new_status->policyload = 1;
+              #else
+                  new_status->sequence = 0;
+                  new_status->policyload = 0;
               #endif
               if (!new_status->enforcing) {
                   new_status->enforcing = 1;
               }
           }'''
-          content = re.sub(pattern, replacement, content, flags=re.DOTALL)
-          with open(file_path, 'w') as f:
-              f.write(content)
-          print("Đã vá selinux_hide.c thành công.")
+              content = re.sub(pattern, replacement, content, flags=re.DOTALL)
+              with open(selinux_hide, 'w') as f:
+                  f.write(content)
+              print(f"Patched avdSeqNo in {selinux_hide}")
+          else:
+              print("WARNING: selinux_hide.c not found")
           EOF
 
       - name: Configure Kernel
