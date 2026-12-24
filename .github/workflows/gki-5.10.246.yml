@@ -25,10 +25,10 @@ jobs:
       - name: Tải source GKI (nhánh android12-5.10, sublevel 246)
         run: |
           mkdir kernel && cd kernel
-          B=common-android12-5.10-2026-01
+          B=common-android12-5.10-2025-12
           repo init -u https://android.googlesource.com/kernel/manifest -b $B --depth=1
-          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android12-5.10-2026-01" | grep -q .; then
-            sed -i 's#"android12-5.10-2026-01"#"deprecated/android12-5.10-2026-01"#g' .repo/manifests/default.xml
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android12-5.10-2025-12" | grep -q .; then
+            sed -i 's#"android12-5.10-2025-12"#"deprecated/android12-5.10-2025-12"#g' .repo/manifests/default.xml
           fi
           repo sync -c -j8 --no-tags --no-clone-bundle
           grep -qx 'SUBLEVEL = 246' common/Makefile
