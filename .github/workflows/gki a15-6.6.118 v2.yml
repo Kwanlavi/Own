@@ -63,23 +63,22 @@ jobs:
           python3 << 'EOF'
           import os, re
 
-          # 1. Vá selinux_hide.c: buộc avd.seqno cố định + sequence/policyload cho kernel < 6.10
+          # 1. Vá selinux_hide.c
           hide_file = 'KernelSU/kernel/feature/selinux_hide.c'
           if os.path.exists(hide_file):
               with open(hide_file, 'r') as f:
                   c = f.read()
 
-              # Buộc avd.seqno = 0/1 ngay sau khi tính avd (không phụ thuộc backup_sepolicy)
+              # Buộc avd.seqno = 1 ngay sau khi tính avd
               if 'avd.seqno = 1;' not in c:
                   c = c.replace(
                       'security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);',
                       'security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);\n    avd.seqno = 1;'
                   )
               else:
-                  # Ghi đè giá trị cố định nếu đã có
                   c = re.sub(r'avd\.seqno\s*=\s*\d+;', 'avd.seqno = 1;', c)
 
-              # Đảm bảo initialize_fake_status trả về sequence=0, policyload=0 cho kernel < 6.10
+              # Đảm bảo sequence=0, policyload=0 cho kernel < 6.10
               if 'new_status->sequence = 0;' not in c:
                   c = c.replace(
                       'new_status->sequence = 4;\n        new_status->policyload = 1;',
@@ -92,26 +91,27 @@ jobs:
           else:
               print("LỖI: Không tìm thấy selinux_hide.c!")
 
-          # 2. Vá selinuxfs.c: ép allowed=0 cho các cặp probe của Duck Detector (DirtySepolicy)
+          # 2. Vá selinuxfs.c (chèn đúng vị trí trước scnprintf trong susfs_sel_write_access)
           selinuxfs = 'common/security/selinux/selinuxfs.c'
           if os.path.exists(selinuxfs):
               with open(selinuxfs, 'r') as f:
                   s = f.read()
 
-              # Chèn logic mask vào hàm susfs_sel_write_access nếu có
               if 'DirtySepolicy mask' not in s:
-                  pattern = r'(susfs_sel_write_access\([^)]*\)\s*\{)'
+                  # Tìm vị trí hàm susfs_sel_write_access để chèn trước lệnh scnprintf
+                  pattern = r'(susfs_sel_write_access\([^)]*\)\s*\{.*?)(length\s*=\s*scnprintf\(buf,)'
                   replacement = r'''\1
                   /* DirtySepolicy mask: force allowed=0 for probe pairs */
                   if (current_uid().val >= 10000) {
-                      if ((strcmp(scontext, "u:r:shell:s0") == 0 && strcmp(tcontext, "u:r:su:s0") == 0) ||
-                          (strcmp(scontext, "u:r:kernel:s0") == 0 && strcmp(tcontext, "u:object_r:adb_data_file:s0") == 0) ||
-                          (strcmp(scontext, "u:r:zygote:s0") == 0 && strcmp(tcontext, "u:object_r:adb_data_file:s0") == 0) ||
-                          (strcmp(scontext, "u:r:untrusted_app:s0") == 0 && strcmp(tcontext, "u:r:ksu:s0") == 0)) {
+                      if ((strcmp(scon, "u:r:shell:s0") == 0 && strcmp(tcon, "u:r:su:s0") == 0) ||
+                          (strcmp(scon, "u:r:kernel:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
+                          (strcmp(scon, "u:r:zygote:s0") == 0 && strcmp(tcon, "u:object_r:adb_data_file:s0") == 0) ||
+                          (strcmp(scon, "u:r:untrusted_app:s0") == 0 && strcmp(tcon, "u:r:ksu:s0") == 0)) {
                           avd.allowed = 0;
                       }
-                  }'''
-                  s = re.sub(pattern, replacement, s, count=1)
+                  }
+                  \2'''
+                  s = re.sub(pattern, replacement, s, count=1, flags=re.DOTALL)
                   with open(selinuxfs, 'w') as f:
                       f.write(s)
                   print("Đã vá DirtySepolicy vào selinuxfs.c.")
