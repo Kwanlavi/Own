@@ -1,4 +1,4 @@
-name: GKI 6.6.118 SukiSU Nova 3.0.0 + SUSFS 2.4.0 + NoMount 2.4.0 + DirtyPatch
+name: GKI 6.6.118 SukiSU Nova 3.0.0 V2
 
 on:
   workflow_dispatch:
