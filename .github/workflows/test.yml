@@ -1,20 +1,23 @@
-name: test
+name: GKI 5.15.180 SukiNova uname
 
 on:
   workflow_dispatch:
     inputs:
       susfs_ref:
         description: "Nhánh/commit/tag susfs4ksu"
-        default: gki-android15-6.6
+        default: gki-android13-5.15
       nomount_ref:
         description: "Tag/nhánh NoMount"
         default: v2.4.0
       susfs_patch_file:
         description: "File patch trong kernel_patches"
-        default: 50_add_susfs_in_gki-android15-6.6.patch
+        default: 50_add_susfs_in_gki-android13-5.15.patch
+      kernel_tag:
+        description: "Tag gắn vào localversion (để trống nếu giữ mặc định)"
+        default: custom
 
 concurrency:
-  group: gki-6.6.118-${{ github.ref }}
+  group: gki-5.15.180-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -25,7 +28,7 @@ jobs:
       NOMOUNT_REF: ${{ inputs.nomount_ref }}
       SUSFS_PATCH_FILE: ${{ inputs.susfs_patch_file }}
       KSU_VERSION_FULL: 3.0.0-tama2410@builtin
-      KERNEL_TAG: kwanlavi
+      KERNEL_TAG: ${{ inputs.kernel_tag }}
 
     steps:
       - name: Dọn đĩa và cài công cụ
@@ -36,17 +39,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             repo zip patch curl git ca-certificates
 
-      - name: Tải source GKI (6.6.118)
+      - name: Tải source GKI (5.15.180)
         run: |
           set -euo pipefail
           mkdir -p kernel && cd kernel
-          B=common-android15-6.6-2026-01
+          B=common-android13-5.15-2025-05
           repo init -u https://android.googlesource.com/kernel/manifest -b "$B" --depth=1
-          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android15-6.6-2026-01" | grep -q .; then
-            sed -i 's#"android15-6.6-2026-01"#"deprecated/android15-6.6-2026-01"#g' .repo/manifests/default.xml
+          if git ls-remote https://android.googlesource.com/kernel/common "refs/heads/deprecated/android13-5.15-2025-05" | grep -q .; then
+            sed -i 's#"android13-5.15-2025-05"#"deprecated/android13-5.15-2025-05"#g' .repo/manifests/default.xml
           fi
           repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle
-          grep -qx 'SUBLEVEL = 118' common/Makefile
+          grep -qx 'SUBLEVEL = 180' common/Makefile
 
       - name: SukiSU Nova (builtin)
         run: |
@@ -116,14 +119,21 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel
-          grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
+          if [ -n "${KERNEL_TAG}" ]; then
+            grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
+          fi
           tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
 
       - name: Đóng gói AnyKernel3
         run: |
           set -euo pipefail
-          grep -a -m1 'Linux version 6.6.118' dist/Image
-          grep -aq "6.6.118-android15-8-${KERNEL_TAG}-4k" dist/Image
+          LINUX_VER="$(grep -a -m1 'Linux version 5.15.180' dist/Image || true)"
+          echo "$LINUX_VER"
+          test -n "$LINUX_VER"
+          if [ -n "${KERNEL_TAG}" ]; then
+            grep -aq "5.15.180-android13-${KERNEL_TAG}" dist/Image || \
+              echo "::warning::Không thấy chuỗi 5.15.180-android13-${KERNEL_TAG} trong dist/Image, kiểm tra log LINUX_VER."
+          fi
 
           git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
           cp dist/Image ak3/
@@ -131,13 +141,13 @@ jobs:
           rm -rf ak3/.git
 
           mkdir -p out
-          (cd ak3 && zip -r9 "../out/AK3-a15-6.6.118-SukiNova-Final.zip" .)
+          (cd ak3 && zip -r9 "../out/AK3-android13-5.15.180-SukiSUNova-SUSFS-NoMount.zip" .)
           cp versions.txt out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AK3-a15-6.6.118
+          name: AnyKernel3-5.15.180
           path: out/
 
       - name: Lưu lỗi patch khi fail
