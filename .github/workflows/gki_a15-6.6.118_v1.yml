@@ -1,4 +1,4 @@
-name: GKI 6.6.118 SukiSU Nova 3.0.0 V1
+name: GKI 6.6.118 SukiNova V1
 on:
   workflow_dispatch:
     inputs:
