@@ -1,4 +1,4 @@
-name: GKI 6.6.118 SukiNova SuSFS Final
+name: test
 
 on:
   workflow_dispatch:
