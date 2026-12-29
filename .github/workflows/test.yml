@@ -68,7 +68,7 @@ jobs:
           sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" KernelSU/kernel/Makefile
           echo "KSU $VER ($SHA)" | tee ../versions.txt
 
-      - name: Patch SUSFS & kiểm tra .rej
+      - name: Patch SUSFS
         run: |
           set -euo pipefail
           git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
@@ -83,10 +83,62 @@ jobs:
 
           (
             cd kernel/common
-            patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
+            patch -p1 --forward --fuzz=2 < "$PATCH_PATH" || true
           )
-          test -z "$(find kernel/common -name '*.rej' -print -quit)"
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
+
+      - name: Vá tay 2 hunk bị lệch dòng do bản vá bảo mật của 5.15.180 (fs/namespace.c, fs/proc/task_mmu.c)
+        run: |
+          set -euo pipefail
+          cd kernel/common
+          python3 - <<'PY'
+          import re, sys
+
+          def insert_after(path, anchor, block, label):
+              s = open(path, encoding='utf-8').read()
+              if block.strip() in s:
+                  print(f"{label}: đã có sẵn, bỏ qua")
+                  return
+              idx = s.find(anchor)
+              if idx == -1:
+                  sys.exit(f"{label}: không tìm thấy mốc '{anchor.strip()}' trong {path}")
+              end = idx + len(anchor)
+              s = s[:end] + "\n" + block + s[end:]
+              open(path, 'w', encoding='utf-8').write(s)
+              print(f"{label}: đã chèn")
+
+          # fs/namespace.c — 2 đoạn của hunk #1 trong patch SUSFS, chèn theo mốc thay vì số dòng
+          insert_after(
+              "fs/namespace.c",
+              "#include <linux/mnt_idmapping.h>",
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS",
+              "namespace.c (susfs_def.h)"
+          )
+          insert_after(
+              "fs/namespace.c",
+              "#include <trace/hooks/blk.h>",
+              "\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              "extern bool susfs_is_current_ksu_domain(void);\n"
+              "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n"
+              "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
+              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
+              "namespace.c (SUS_MOUNT extern)"
+          )
+
+          # fs/proc/task_mmu.c — hunk #1
+          insert_after(
+              "fs/proc/task_mmu.c",
+              "#include <trace/hooks/mm.h>",
+              "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)",
+              "task_mmu.c (susfs_def.h)"
+          )
+          PY
+          rm -f fs/namespace.c.rej fs/proc/task_mmu.c.rej
+          test -z "$(find . -name '*.rej' -print -quit)"
 
       - name: Thêm NoMount (built-in)
         run: |
