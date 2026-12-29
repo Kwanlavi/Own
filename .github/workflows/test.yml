@@ -1,5 +1,8 @@
 name: GKI 5.15.180 SukiNova uname
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
@@ -38,6 +41,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             repo zip patch curl git ca-certificates
+          df -h /
 
       - name: Tải source GKI (5.15.180)
         run: |
@@ -56,6 +60,7 @@ jobs:
           set -euo pipefail
           cd kernel
           git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          mkdir -p common/drivers
           ln -sfn ../../KernelSU/kernel common/drivers/kernelsu
           grep -qxF 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
@@ -71,8 +76,10 @@ jobs:
       - name: Patch SUSFS
         run: |
           set -euo pipefail
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
-          git -C susfs4ksu checkout "$SUSFS_REF"
+          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || {
+            git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+            git -C susfs4ksu checkout "$SUSFS_REF"
+          }
 
           P="$PWD/susfs4ksu/kernel_patches"
           PATCH_PATH="$P/$SUSFS_PATCH_FILE"
@@ -81,21 +88,26 @@ jobs:
           cp -r "$P/fs/." kernel/common/fs/
           cp -r "$P/include/linux/." kernel/common/include/linux/
 
+          set +e
           (
             cd kernel/common
-            patch -p1 --forward --fuzz=2 < "$PATCH_PATH" || true
+            patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
           )
+          RC=$?
+          set -e
+          echo "patch exit code: $RC"
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
 
-      - name: Vá tay 2 hunk bị lệch dòng do bản vá bảo mật của 5.15.180 (fs/namespace.c, fs/proc/task_mmu.c)
+      - name: Vá tay 2 hunk bị lệch dòng (fs/namespace.c, fs/proc/task_mmu.c)
         run: |
           set -euo pipefail
           cd kernel/common
           python3 - <<'PY'
-          import re, sys
+          import sys
 
           def insert_after(path, anchor, block, label):
-              s = open(path, encoding='utf-8').read()
+              with open(path, encoding='utf-8') as f:
+                  s = f.read()
               if block.strip() in s:
                   print(f"{label}: đã có sẵn, bỏ qua")
                   return
@@ -104,10 +116,10 @@ jobs:
                   sys.exit(f"{label}: không tìm thấy mốc '{anchor.strip()}' trong {path}")
               end = idx + len(anchor)
               s = s[:end] + "\n" + block + s[end:]
-              open(path, 'w', encoding='utf-8').write(s)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(s)
               print(f"{label}: đã chèn")
 
-          # fs/namespace.c — 2 đoạn của hunk #1 trong patch SUSFS, chèn theo mốc thay vì số dòng
           insert_after(
               "fs/namespace.c",
               "#include <linux/mnt_idmapping.h>",
@@ -126,8 +138,6 @@ jobs:
               "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
               "namespace.c (SUS_MOUNT extern)"
           )
-
-          # fs/proc/task_mmu.c — hunk #1
           insert_after(
               "fs/proc/task_mmu.c",
               "#include <trace/hooks/mm.h>",
@@ -138,12 +148,17 @@ jobs:
           )
           PY
           rm -f fs/namespace.c.rej fs/proc/task_mmu.c.rej
-          test -z "$(find . -name '*.rej' -print -quit)"
+          REJ=$(find . -name '*.rej' -print)
+          if [ -n "$REJ" ]; then
+            echo "Còn file .rej:"
+            echo "$REJ"
+            exit 1
+          fi
 
       - name: Thêm NoMount (built-in)
         run: |
           set -euo pipefail
-          git clone --depth=1 -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount nomount
+          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount nomount
           mkdir -p kernel/common/fs/nomount
           cp -r nomount/kernel/src/. kernel/common/fs/nomount/
 
@@ -204,10 +219,14 @@ jobs:
 
       - name: Lưu lỗi patch khi fail
         if: failure()
+        run: |
+          mkdir -p reject_logs
+          find kernel/common -name '*.rej' -exec cp --parents {} reject_logs/ \; 2>/dev/null || true
+          cp versions.txt reject_logs/ 2>/dev/null || true
+      - name: Upload lỗi patch
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rejects
-          path: |
-            kernel/common/**/*.rej
-            versions.txt
+          path: reject_logs/
           if-no-files-found: ignore
