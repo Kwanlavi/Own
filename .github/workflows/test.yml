@@ -98,7 +98,7 @@ jobs:
           echo "patch exit code: $RC"
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
 
-      - name: Vá tay hunk lệch dòng & sửa header task_mmu.c
+      - name: Vá tay hunk lệch dòng & sửa task_mmu.c
         run: |
           set -euo pipefail
           cd kernel/common
@@ -150,60 +150,30 @@ jobs:
               "namespace.c (SUS_MOUNT extern)"
           )
 
-          has_susfs_h = os.path.isfile("include/linux/susfs.h")
-          susfs_inc = (
-              "#include <linux/susfs_def.h>\n"
-              + ("#include <linux/susfs.h>\n" if has_susfs_h else "")
-          )
-          task_mmu_block = (
-              "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
-              + susfs_inc +
-              "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
-              "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (false)\n"
-              "#endif\n"
-              "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
-              "#define SUSFS_IS_INODE_SUS_MAP(inode) (false)\n"
-              "#endif\n"
-              "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)"
-          )
-
-          insert_after_any(
-              "fs/proc/task_mmu.c",
-              ["#include <trace/hooks/mm.h>", "#include <linux/mm.h>"],
-              task_mmu_block,
-              "task_mmu.c (susfs headers + guards)"
-          )
-          PY
-
-          # Nếu patch đã chèn susfs_def.h nhưng thiếu susfs.h / macro guard ở task_mmu.c
-          python3 - <<'PY'
+          # Chèn trực tiếp ở đầu fs/proc/task_mmu.c để mọi hàm bên dưới đều thấy macro
           path = "fs/proc/task_mmu.c"
           with open(path, encoding='utf-8') as f:
               s = f.read()
-          changed = False
-          if "#include <linux/susfs_def.h>" in s and "#include <linux/susfs.h>" not in s:
-              s = s.replace(
-                  "#include <linux/susfs_def.h>",
-                  "#include <linux/susfs_def.h>\n#include <linux/susfs.h>",
-                  1
-              )
-              changed = True
-          if "SUSFS_IS_INODE_OPEN_REDIRECT(" in s and "ifndef SUSFS_IS_INODE_OPEN_REDIRECT" not in s:
-              guard = (
-                  "\n#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
+
+          marker = "/* SUSFS_TASK_MMU_GUARD */"
+          if marker not in s:
+              guard_block = (
+                  f"{marker}\n"
+                  "#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs_def.h>\n"
+                  + ("#include <linux/susfs.h>\n" if os.path.isfile("include/linux/susfs.h") else "")
+                  + "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
                   "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (false)\n"
                   "#endif\n"
                   "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
                   "#define SUSFS_IS_INODE_SUS_MAP(inode) (false)\n"
                   "#endif\n"
+                  "#endif\n\n"
               )
-              anchor = "#include <linux/susfs.h>" if "#include <linux/susfs.h>" in s else "#include <linux/susfs_def.h>"
-              s = s.replace(anchor, anchor + guard, 1)
-              changed = True
-          if changed:
+              s = guard_block + s
               with open(path, 'w', encoding='utf-8') as f:
                   f.write(s)
-              print("task_mmu.c: đã bổ sung susfs.h / macro fallback")
+              print("task_mmu.c: đã chèn guard ở đầu file")
           PY
 
           REJ_FILES=$(find . -name '*.rej' -print)
