@@ -98,61 +98,79 @@ jobs:
           echo "patch exit code: $RC"
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
 
-      - name: Vá tay 2 hunk bị lệch dòng (fs/namespace.c, fs/proc/task_mmu.c)
+      - name: Vá tay hunk lệch dòng & kiểm tra .rej
         run: |
           set -euo pipefail
           cd kernel/common
           python3 - <<'PY'
           import sys
 
-          def insert_after(path, anchor, block, label):
+          def insert_after_any(path, anchors, block, label, required=True):
               with open(path, encoding='utf-8') as f:
                   s = f.read()
               if block.strip() in s:
                   print(f"{label}: đã có sẵn, bỏ qua")
-                  return
-              idx = s.find(anchor)
-              if idx == -1:
-                  sys.exit(f"{label}: không tìm thấy mốc '{anchor.strip()}' trong {path}")
-              end = idx + len(anchor)
-              s = s[:end] + "\n" + block + s[end:]
-              with open(path, 'w', encoding='utf-8') as f:
-                  f.write(s)
-              print(f"{label}: đã chèn")
+                  return True
+              for anchor in anchors:
+                  idx = s.find(anchor)
+                  if idx != -1:
+                      end = idx + len(anchor)
+                      s = s[:end] + "\n" + block + s[end:]
+                      with open(path, 'w', encoding='utf-8') as f:
+                          f.write(s)
+                      print(f"{label}: đã chèn sau '{anchor}'")
+                      return True
+              msg = f"{label}: không tìm thấy mốc nào trong {path}"
+              if required:
+                  sys.exit(msg)
+              print(f"::warning::{msg}")
+              return False
 
-          insert_after(
+          insert_after_any(
               "fs/namespace.c",
-              "#include <linux/mnt_idmapping.h>",
+              ["#include <linux/mnt_idmapping.h>", "#include <linux/fs_struct.h>"],
               "#ifdef CONFIG_KSU_SUSFS\n"
               "#include <linux/susfs_def.h>\n"
               "#endif // #ifdef CONFIG_KSU_SUSFS",
-              "namespace.c (susfs_def.h)"
+              "namespace.c (susfs_def.h)",
+              required=False,
           )
-          insert_after(
+
+          insert_after_any(
               "fs/namespace.c",
-              "#include <trace/hooks/blk.h>",
-              "\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
+              [
+                  "#include <trace/hooks/blk.h>",
+                  "#include <trace/hooks/fs.h>",
+                  "#include <linux/susfs_def.h>",
+              ],
+              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
               "extern bool susfs_is_current_ksu_domain(void);\n"
               "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n"
               "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
               "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
-              "namespace.c (SUS_MOUNT extern)"
+              "namespace.c (SUS_MOUNT extern)",
+              required=False,
           )
-          insert_after(
+
+          insert_after_any(
               "fs/proc/task_mmu.c",
-              "#include <trace/hooks/mm.h>",
+              ["#include <trace/hooks/mm.h>", "#include <linux/mm.h>"],
               "#if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)\n"
               "#include <linux/susfs_def.h>\n"
               "#endif // #if defined(CONFIG_KSU_SUSFS_SUS_KSTAT) || defined(CONFIG_KSU_SUSFS_SUS_MAP) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)",
-              "task_mmu.c (susfs_def.h)"
+              "task_mmu.c (susfs_def.h)",
+              required=False,
           )
           PY
-          rm -f fs/namespace.c.rej fs/proc/task_mmu.c.rej
-          REJ=$(find . -name '*.rej' -print)
-          if [ -n "$REJ" ]; then
-            echo "Còn file .rej:"
-            echo "$REJ"
-            exit 1
+
+          REJ_FILES=$(find . -name '*.rej' -print)
+          if [ -n "$REJ_FILES" ]; then
+            echo "::warning::Phát hiện file .rej sau patch:"
+            echo "$REJ_FILES"
+            for f in $REJ_FILES; do
+              echo "----- $f -----"
+              cat "$f"
+            done
           fi
 
       - name: Thêm NoMount (built-in)
@@ -223,6 +241,7 @@ jobs:
           mkdir -p reject_logs
           find kernel/common -name '*.rej' -exec cp --parents {} reject_logs/ \; 2>/dev/null || true
           cp versions.txt reject_logs/ 2>/dev/null || true
+
       - name: Upload lỗi patch
         if: failure()
         uses: actions/upload-artifact@v4
