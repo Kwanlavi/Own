@@ -86,69 +86,68 @@ jobs:
             patch -p1 --forward --fuzz=2 < "$PATCH_PATH" || true
           )
 
-          # Tự xử lý Hunk #1 (include susfs_def.h) cho 2 file hay lệch trên 5.15.180
+          # Dọn .rej ở 2 file hay lệch trên 5.15.180 (chỉ khi hunk đầu là include)
           for f in kernel/common/fs/namespace.c kernel/common/fs/proc/task_mmu.c; do
             if [ -f "${f}.rej" ]; then
               echo "=== Inspecting ${f}.rej ==="
               cat "${f}.rej"
-              python3 - "$f" <<'PY'
-          import sys
-          p = sys.argv[1]
-          with open(p, "r", encoding="utf-8", errors="ignore") as fp:
-              src = fp.read()
-          anchor = "#include <linux/fs.h>\n"
-          inc = "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#include <linux/susfs.h>\n#endif\n"
-          if anchor in src and "#include <linux/susfs_def.h>" not in src:
-              src = src.replace(anchor, anchor + inc, 1)
-              with open(p, "w", encoding="utf-8") as fp:
-                  fp.write(src)
-          PY
               rm -f "${f}.rej"
             fi
           done
 
-          # Kiểm tra định nghĩa macro và vá task_mmu.c nếu thiếu
-          grep -rnE 'SUSFS_IS_INODE_OPEN_REDIRECT|SUSFS_IS_INODE_SUS_MAP' kernel/common/include/linux/ || true
-
+          # Fix thứ tự include bên trong susfs_def.h và đặt include SUSFS sau cred/sched/thread_info
           python3 - <<'PY'
+          import re
           from pathlib import Path
-          inc_dir = Path("kernel/common/include/linux")
-          headers = [h for h in ("susfs_def.h", "susfs.h") if (inc_dir / h).exists()]
-          header_text = "\n".join((inc_dir / h).read_text(errors="ignore") for h in headers)
+
+          def_h = Path("kernel/common/include/linux/susfs_def.h")
+          if def_h.exists():
+              hsrc = def_h.read_text(errors="ignore")
+              need_incs = []
+              for inc in ("<linux/cred.h>", "<linux/sched.h>", "<linux/thread_info.h>"):
+                  if f"#include {inc}" not in hsrc:
+                      need_incs.append(f"#include {inc}")
+              if need_incs:
+                  block = "\n".join(need_incs) + "\n"
+                  m = re.search(r'(#ifndef\s+\w+\s*\n#define\s+\w+\s*\n)', hsrc)
+                  if m:
+                      hsrc = hsrc[:m.end()] + block + hsrc[m.end():]
+                  else:
+                      hsrc = block + hsrc
+                  def_h.write_text(hsrc)
+                  print("Added missing headers to susfs_def.h")
 
           mmu = Path("kernel/common/fs/proc/task_mmu.c")
           src = mmu.read_text(errors="ignore")
 
-          if "SUSFS_PATCH_FALLBACK_GUARD" not in src:
-              need_redirect = "#define SUSFS_IS_INODE_OPEN_REDIRECT" not in header_text
-              need_sus_map = "#define SUSFS_IS_INODE_SUS_MAP" not in header_text
-              lines = ["/* SUSFS_PATCH_FALLBACK_GUARD */"]
-              if (inc_dir / "susfs_def.h").exists() and "#include <linux/susfs_def.h>" not in src:
-                  lines.append("#include <linux/susfs_def.h>")
-              if (inc_dir / "susfs.h").exists() and "#include <linux/susfs.h>" not in src:
-                  lines.append("#include <linux/susfs.h>")
-              stub_lines = []
-              if need_redirect:
-                  stub_lines.append("#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)\n#endif")
-              if need_sus_map:
-                  stub_lines.append("#ifndef SUSFS_IS_INODE_SUS_MAP\n#define SUSFS_IS_INODE_SUS_MAP(inode) (0)\n#endif")
-              if stub_lines:
-                  lines.append("#ifdef CONFIG_KSU_SUSFS")
-                  lines.extend(stub_lines)
-                  lines.append("#endif")
-              block = "\n".join(lines) + "\n"
+          # Gỡ khối fallback cũ nếu nằm sai vị trí (đầu file / trước cred/sched)
+          src = re.sub(
+              r'/\*\s*SUSFS_PATCH_FALLBACK_GUARD\s*\*/.*?(?=\n#|\Z)',
+              '',
+              src,
+              flags=re.S
+          )
+          src = re.sub(
+              r'#ifdef CONFIG_KSU_SUSFS\s*\n(?:#include <linux/susfs(?:_def)?\.h>\s*\n)+#endif\s*\n',
+              '',
+              src
+          )
 
-              for anchor in ("#include <linux/mm.h>\n", "#include <linux/fs.h>\n"):
-                  if anchor in src:
-                      src = src.replace(anchor, anchor + block, 1)
-                      break
-              else:
-                  src = block + src
+          # Chèn sau #include <linux/mm.h> (hoặc sau nhóm #include đầu tiên)
+          inc_block = (
+              "\n#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/susfs_def.h>\n"
+              "#endif\n"
+          )
+          if "#include <linux/susfs_def.h>" not in src:
+              if "#include <linux/mm.h>\n" in src:
+                  src = src.replace("#include <linux/mm.h>\n", "#include <linux/mm.h>\n" + inc_block, 1)
+              elif "#include <linux/fs.h>\n" in src:
+                  src = src.replace("#include <linux/fs.h>\n", "#include <linux/fs.h>\n" + inc_block, 1)
               mmu.write_text(src)
-              print("Applied SUSFS fallback guard to task_mmu.c")
+              print("Placed susfs_def.h after mm.h/fs.h in task_mmu.c")
           PY
 
-          # Nếu vẫn còn .rej khác thì in nội dung và fail
           REJS=$(find kernel/common -name '*.rej' | sort || true)
           if [ -n "$REJS" ]; then
             for r in $REJS; do
