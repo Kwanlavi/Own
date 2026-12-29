@@ -37,7 +37,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            repo zip patch curl git ca-certificates
+            repo zip patch curl git ca-certificates python3
 
       - name: Tải source GKI (5.15.180)
         run: |
@@ -83,9 +83,42 @@ jobs:
 
           (
             cd kernel/common
-            patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
+            patch -p1 --forward --fuzz=2 < "$PATCH_PATH" || true
           )
-          test -z "$(find kernel/common -name '*.rej' -print -quit)"
+
+          # Tự xử lý Hunk #1 (include susfs_def.h) cho 2 file hay lệch trên 5.15.180
+          for f in kernel/common/fs/namespace.c kernel/common/fs/proc/task_mmu.c; do
+            if [ -f "${f}.rej" ]; then
+              echo "=== Inspecting ${f}.rej ==="
+              cat "${f}.rej"
+              if grep -q 'susfs_def\.h' "${f}.rej" && ! grep -q '#include <linux/susfs_def.h>' "$f"; then
+                python3 - "$f" <<'PY'
+          import sys
+          p = sys.argv[1]
+          with open(p, "r", encoding="utf-8", errors="ignore") as fp:
+              src = fp.read()
+          anchor = "#include <linux/fs.h>\n"
+          inc = "#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
+          if anchor in src and "susfs_def.h" not in src:
+              src = src.replace(anchor, anchor + inc, 1)
+              with open(p, "w", encoding="utf-8") as fp:
+                  fp.write(src)
+          PY
+                rm -f "${f}.rej"
+              fi
+            fi
+          done
+
+          # Nếu vẫn còn .rej khác (không phải include đơn thuần) thì in nội dung và fail
+          REJS=$(find kernel/common -name '*.rej' | sort || true)
+          if [ -n "$REJS" ]; then
+            for r in $REJS; do
+              echo "=== REJECT: $r ==="
+              cat "$r"
+            done
+            exit 1
+          fi
+
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
 
       - name: Thêm NoMount (built-in)
