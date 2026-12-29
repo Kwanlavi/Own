@@ -145,7 +145,6 @@ jobs:
             grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
           fi
 
-          # Đảm bảo task_mmu.c có khai báo/fallback cho 2 macro SUSFS nếu header nhánh 5.15.180 thiếu
           python3 - <<'PY'
           import re
           from pathlib import Path
@@ -163,30 +162,75 @@ jobs:
                   hsrc = (hsrc[:m.end()] + block + hsrc[m.end():]) if m else (block + hsrc)
                   def_h.write_text(hsrc)
 
-          mmu = Path("common/fs/proc/task_mmu.c")
-          src = mmu.read_text(errors="ignore")
-
-          guard = (
-              "\n#ifdef CONFIG_KSU_SUSFS\n"
-              "#include <linux/susfs_def.h>\n"
-              "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
-              "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)\n"
-              "#endif\n"
-              "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
-              "#define SUSFS_IS_INODE_SUS_MAP(inode) (0)\n"
-              "#endif\n"
-              "#endif\n"
-          )
-
-          if "SUSFS_IS_INODE_SUS_MAP" in src and "SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)" not in src:
-              matches = list(re.finditer(r'^#include\s+<linux/[^>]+>\s*$', src, flags=re.M))
+          def insert_after_includes(src: str, block: str) -> str:
+              matches = list(re.finditer(r'^#include\s+<[^>]+>\s*$', src, flags=re.M))
               if matches:
                   pos = matches[-1].end()
-                  src = src[:pos] + guard + src[pos:]
-              else:
-                  src = guard + src
-              mmu.write_text(src)
-              print("Applied SUSFS fallback guard to common/fs/proc/task_mmu.c")
+                  return src[:pos] + block + src[pos:]
+              return block + src
+
+          mmu = Path("common/fs/proc/task_mmu.c")
+          if mmu.exists():
+              src = mmu.read_text(errors="ignore")
+              guard = (
+                  "\n#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs_def.h>\n"
+                  "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
+                  "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)\n"
+                  "#endif\n"
+                  "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
+                  "#define SUSFS_IS_INODE_SUS_MAP(inode) (0)\n"
+                  "#endif\n"
+                  "#endif\n"
+              )
+              if "SUSFS_IS_INODE_SUS_MAP" in src and "SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)" not in src:
+                  src = insert_after_includes(src, guard)
+                  mmu.write_text(src)
+                  print("Applied SUSFS fallback guard to common/fs/proc/task_mmu.c")
+
+          ns = Path("common/fs/namespace.c")
+          if ns.exists():
+              src = ns.read_text(errors="ignore")
+              ns_guard = (
+                  "\n#ifdef CONFIG_KSU_SUSFS\n"
+                  "#include <linux/susfs_def.h>\n"
+                  "#include <linux/susfs.h>\n"
+                  "#ifndef VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT\n"
+                  "#define VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT 0\n"
+                  "#endif\n"
+                  "#ifndef DEFAULT_KSU_MNT_GROUP_ID\n"
+                  "#define DEFAULT_KSU_MNT_GROUP_ID 0\n"
+                  "#endif\n"
+                  "#ifndef DEFAULT_KSU_MNT_ID\n"
+                  "#define DEFAULT_KSU_MNT_ID 0\n"
+                  "#endif\n"
+                  "#ifndef CL_COPY_MNT_NS\n"
+                  "#define CL_COPY_MNT_NS 0\n"
+                  "#endif\n"
+                  "#ifndef susfs_is_current_ksu_domain\n"
+                  "static inline bool susfs_is_current_ksu_domain(void) { return false; }\n"
+                  "#endif\n"
+                  "#ifndef susfs_is_current_proc_umounted\n"
+                  "static inline bool susfs_is_current_proc_umounted(void) { return false; }\n"
+                  "#endif\n"
+                  "#endif\n"
+              )
+              if "VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT" in src and "DEFAULT_KSU_MNT_GROUP_ID 0" not in src:
+                  src = insert_after_includes(src, ns_guard)
+                  ns.write_text(src)
+                  print("Applied SUSFS fallback guard to common/fs/namespace.c")
+
+              susfs_c = Path("common/fs/susfs.c")
+              susfs_src = susfs_c.read_text(errors="ignore") if susfs_c.exists() else ""
+              if "susfs_is_sdcard_android_data_not_decrypted" in src and "susfs_is_sdcard_android_data_not_decrypted" not in susfs_src:
+                  src = re.sub(
+                      r'if\s*\(\s*static_branch_unlikely\s*\(\s*&susfs_is_sdcard_android_data_not_decrypted\s*\)\s*\)\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}',
+                      '',
+                      src,
+                      flags=re.S
+                  )
+                  ns.write_text(src)
+                  print("Stripped undeclared susfs_is_sdcard_android_data_not_decrypted branch in common/fs/namespace.c")
           PY
 
           if [ -x tools/bazel ]; then
@@ -232,3 +276,4 @@ jobs:
             kernel/common/**/*.rej
             versions.txt
           if-no-files-found: ignore
+```[cite: 1, 2, 3, 4]
