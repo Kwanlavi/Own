@@ -1,8 +1,5 @@
 name: GKI 5.15.180 SukiNova uname
 
-permissions:
-  contents: read
-
 on:
   workflow_dispatch:
     inputs:
@@ -41,7 +38,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             repo zip patch curl git ca-certificates
-          df -h /
 
       - name: Tải source GKI (5.15.180)
         run: |
@@ -60,7 +56,6 @@ jobs:
           set -euo pipefail
           cd kernel
           git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
-          mkdir -p common/drivers
           ln -sfn ../../KernelSU/kernel common/drivers/kernelsu
           grep -qxF 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
@@ -73,13 +68,11 @@ jobs:
           sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" KernelSU/kernel/Makefile
           echo "KSU $VER ($SHA)" | tee ../versions.txt
 
-      - name: Patch SUSFS
+      - name: Patch SUSFS & kiểm tra .rej
         run: |
           set -euo pipefail
-          git clone --depth=1 -b "$SUSFS_REF" https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu || {
-            git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
-            git -C susfs4ksu checkout "$SUSFS_REF"
-          }
+          git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          git -C susfs4ksu checkout "$SUSFS_REF"
 
           P="$PWD/susfs4ksu/kernel_patches"
           PATCH_PATH="$P/$SUSFS_PATCH_FILE"
@@ -88,108 +81,17 @@ jobs:
           cp -r "$P/fs/." kernel/common/fs/
           cp -r "$P/include/linux/." kernel/common/include/linux/
 
-          set +e
           (
             cd kernel/common
             patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
           )
-          RC=$?
-          set -e
-          echo "patch exit code: $RC"
+          test -z "$(find kernel/common -name '*.rej' -print -quit)"
           grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h | tee -a versions.txt
-
-      - name: Vá tay hunk lệch dòng & sửa task_mmu.c
-        run: |
-          set -euo pipefail
-          cd kernel/common
-          python3 - <<'PY'
-          import os, sys
-
-          def insert_after_any(path, anchors, block, label, required=False):
-              with open(path, encoding='utf-8') as f:
-                  s = f.read()
-              if block.strip() in s:
-                  print(f"{label}: đã có sẵn, bỏ qua")
-                  return True
-              for anchor in anchors:
-                  idx = s.find(anchor)
-                  if idx != -1:
-                      end = idx + len(anchor)
-                      s = s[:end] + "\n" + block + s[end:]
-                      with open(path, 'w', encoding='utf-8') as f:
-                          f.write(s)
-                      print(f"{label}: đã chèn sau '{anchor}'")
-                      return True
-              msg = f"{label}: không tìm thấy mốc nào trong {path}"
-              if required:
-                  sys.exit(msg)
-              print(f"::warning::{msg}")
-              return False
-
-          insert_after_any(
-              "fs/namespace.c",
-              ["#include <linux/mnt_idmapping.h>", "#include <linux/fs_struct.h>"],
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "#include <linux/susfs_def.h>\n"
-              "#endif // #ifdef CONFIG_KSU_SUSFS",
-              "namespace.c (susfs_def.h)"
-          )
-
-          insert_after_any(
-              "fs/namespace.c",
-              [
-                  "#include <trace/hooks/blk.h>",
-                  "#include <trace/hooks/fs.h>",
-                  "#include <linux/susfs_def.h>",
-              ],
-              "#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n"
-              "extern bool susfs_is_current_ksu_domain(void);\n"
-              "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n\n"
-              "#define CL_COPY_MNT_NS BIT(25) /* used by copy_mnt_ns() */\n"
-              "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT",
-              "namespace.c (SUS_MOUNT extern)"
-          )
-
-          # Chèn trực tiếp ở đầu fs/proc/task_mmu.c để mọi hàm bên dưới đều thấy macro
-          path = "fs/proc/task_mmu.c"
-          with open(path, encoding='utf-8') as f:
-              s = f.read()
-
-          marker = "/* SUSFS_TASK_MMU_GUARD */"
-          if marker not in s:
-              guard_block = (
-                  f"{marker}\n"
-                  "#ifdef CONFIG_KSU_SUSFS\n"
-                  "#include <linux/susfs_def.h>\n"
-                  + ("#include <linux/susfs.h>\n" if os.path.isfile("include/linux/susfs.h") else "")
-                  + "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
-                  "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (false)\n"
-                  "#endif\n"
-                  "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
-                  "#define SUSFS_IS_INODE_SUS_MAP(inode) (false)\n"
-                  "#endif\n"
-                  "#endif\n\n"
-              )
-              s = guard_block + s
-              with open(path, 'w', encoding='utf-8') as f:
-                  f.write(s)
-              print("task_mmu.c: đã chèn guard ở đầu file")
-          PY
-
-          REJ_FILES=$(find . -name '*.rej' -print)
-          if [ -n "$REJ_FILES" ]; then
-            echo "::warning::Phát hiện file .rej sau patch:"
-            echo "$REJ_FILES"
-            for f in $REJ_FILES; do
-              echo "----- $f -----"
-              cat "$f"
-            done
-          fi
 
       - name: Thêm NoMount (built-in)
         run: |
           set -euo pipefail
-          git clone -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount nomount
+          git clone --depth=1 -b "$NOMOUNT_REF" https://github.com/maxsteeel/nomount nomount
           mkdir -p kernel/common/fs/nomount
           cp -r nomount/kernel/src/. kernel/common/fs/nomount/
 
@@ -209,9 +111,13 @@ jobs:
           for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_NOMOUNT=y; do
             grep -qxF "$cfg" arch/arm64/configs/gki_defconfig || echo "$cfg" >> arch/arm64/configs/gki_defconfig
           done
-          sed -i 's/check_defconfig//' build.config.gki
+          if [ -f build.config.gki ]; then
+            sed -i 's/check_defconfig//' build.config.gki
+          fi
           rm -f android/abi_gki_protected_exports_*
-          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+          if [ -f BUILD.bazel ]; then
+            sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+          fi
 
       - name: Build kernel
         run: |
@@ -220,7 +126,14 @@ jobs:
           if [ -n "${KERNEL_TAG}" ]; then
             grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
           fi
-          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+          if [ -x tools/bazel ]; then
+            tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+          else
+            # Fallback cho nhánh 5.15 cũ nếu không có Bazel wrapper
+            BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
+            mkdir -p "$GITHUB_WORKSPACE/dist"
+            cp out/android13-5.15/dist/Image "$GITHUB_WORKSPACE/dist/"
+          fi
 
       - name: Đóng gói AnyKernel3
         run: |
@@ -229,8 +142,8 @@ jobs:
           echo "$LINUX_VER"
           test -n "$LINUX_VER"
           if [ -n "${KERNEL_TAG}" ]; then
-            grep -aq "5.15.180-android13-${KERNEL_TAG}" dist/Image || \
-              echo "::warning::Không thấy chuỗi 5.15.180-android13-${KERNEL_TAG} trong dist/Image, kiểm tra log LINUX_VER."
+            grep -aq "5.15.180-android13-.*${KERNEL_TAG}" dist/Image || \
+              echo "::warning::Không thấy chuỗi 5.15.180-android13-...-${KERNEL_TAG} trong dist/Image, kiểm tra log LINUX_VER."
           fi
 
           git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
@@ -250,15 +163,10 @@ jobs:
 
       - name: Lưu lỗi patch khi fail
         if: failure()
-        run: |
-          mkdir -p reject_logs
-          find kernel/common -name '*.rej' -exec cp --parents {} reject_logs/ \; 2>/dev/null || true
-          cp versions.txt reject_logs/ 2>/dev/null || true
-
-      - name: Upload lỗi patch
-        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: rejects
-          path: reject_logs/
+          path: |
+            kernel/common/**/*.rej
+            versions.txt
           if-no-files-found: ignore
