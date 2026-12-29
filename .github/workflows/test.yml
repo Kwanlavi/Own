@@ -94,56 +94,6 @@ jobs:
             fi
           done
 
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          def_h = Path("kernel/common/include/linux/susfs_def.h")
-          if def_h.exists():
-              hsrc = def_h.read_text(errors="ignore")
-              need_incs = []
-              for inc in ("<linux/cred.h>", "<linux/thread_info.h>"):
-                  if f"#include {inc}" not in hsrc:
-                      need_incs.append(f"#include {inc}")
-              if need_incs:
-                  block = "\n".join(need_incs) + "\n"
-                  m = re.search(r'(#ifndef\s+\w+\s*\n#define\s+\w+\s*\n)', hsrc)
-                  if m:
-                      hsrc = hsrc[:m.end()] + block + hsrc[m.end():]
-                  else:
-                      hsrc = block + hsrc
-                  def_h.write_text(hsrc)
-
-          mmu = Path("kernel/common/fs/proc/task_mmu.c")
-          src = mmu.read_text(errors="ignore")
-
-          if "#include <linux/susfs_def.h>" not in src:
-              inc_block = "\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs_def.h>\n#endif\n"
-              if "#include <linux/mm.h>\n" in src:
-                  src = src.replace("#include <linux/mm.h>\n", "#include <linux/mm.h>\n" + inc_block, 1)
-              elif "#include <linux/fs.h>\n" in src:
-                  src = src.replace("#include <linux/fs.h>\n", "#include <linux/fs.h>\n" + inc_block, 1)
-
-          fallback_block = (
-              "\n#ifdef CONFIG_KSU_SUSFS\n"
-              "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
-              "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)\n"
-              "#endif\n"
-              "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
-              "#define SUSFS_IS_INODE_SUS_MAP(inode) (0)\n"
-              "#endif\n"
-              "#endif\n"
-          )
-          if "SUSFS_IS_INODE_OPEN_REDIRECT(inode)" in src and "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT" not in src:
-              if "#include <linux/susfs_def.h>\n" in src:
-                  src = src.replace("#include <linux/susfs_def.h>\n", "#include <linux/susfs_def.h>\n" + fallback_block, 1)
-              else:
-                  src = src.replace("#include <linux/mm.h>\n", "#include <linux/mm.h>\n" + fallback_block, 1)
-
-          mmu.write_text(src)
-          print("Applied task_mmu.c SUSFS include & macro fallbacks")
-          PY
-
           REJS=$(find kernel/common -name '*.rej' | sort || true)
           if [ -n "$REJS" ]; then
             for r in $REJS; do
@@ -190,9 +140,55 @@ jobs:
         run: |
           set -euo pipefail
           cd kernel
+
           if [ -n "${KERNEL_TAG}" ]; then
             grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
           fi
+
+          # Đảm bảo task_mmu.c có khai báo/fallback cho 2 macro SUSFS nếu header nhánh 5.15.180 thiếu
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          def_h = Path("common/include/linux/susfs_def.h")
+          if def_h.exists():
+              hsrc = def_h.read_text(errors="ignore")
+              need_incs = [
+                  inc for inc in ("<linux/cred.h>", "<linux/thread_info.h>")
+                  if f"#include {inc}" not in hsrc
+              ]
+              if need_incs:
+                  block = "\n".join(f"#include {i}" for i in need_incs) + "\n"
+                  m = re.search(r'(#ifndef\s+\w+\s*\n#define\s+\w+\s*\n)', hsrc)
+                  hsrc = (hsrc[:m.end()] + block + hsrc[m.end():]) if m else (block + hsrc)
+                  def_h.write_text(hsrc)
+
+          mmu = Path("common/fs/proc/task_mmu.c")
+          src = mmu.read_text(errors="ignore")
+
+          guard = (
+              "\n#ifdef CONFIG_KSU_SUSFS\n"
+              "#include <linux/susfs_def.h>\n"
+              "#ifndef SUSFS_IS_INODE_OPEN_REDIRECT\n"
+              "#define SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)\n"
+              "#endif\n"
+              "#ifndef SUSFS_IS_INODE_SUS_MAP\n"
+              "#define SUSFS_IS_INODE_SUS_MAP(inode) (0)\n"
+              "#endif\n"
+              "#endif\n"
+          )
+
+          if "SUSFS_IS_INODE_SUS_MAP" in src and "SUSFS_IS_INODE_OPEN_REDIRECT(inode) (0)" not in src:
+              matches = list(re.finditer(r'^#include\s+<linux/[^>]+>\s*$', src, flags=re.M))
+              if matches:
+                  pos = matches[-1].end()
+                  src = src[:pos] + guard + src[pos:]
+              else:
+                  src = guard + src
+              mmu.write_text(src)
+              print("Applied SUSFS fallback guard to common/fs/proc/task_mmu.c")
+          PY
+
           if [ -x tools/bazel ]; then
             tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
           else
