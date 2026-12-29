@@ -1,4 +1,4 @@
-name: GKI 5.15.180 SukiNova uname
+name: GKI 5.15.180 SukiNova unam
 
 on:
   workflow_dispatch:
