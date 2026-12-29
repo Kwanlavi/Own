@@ -109,7 +109,44 @@ jobs:
             fi
           done
 
-          # Nếu vẫn còn .rej khác (không phải include đơn thuần) thì in nội dung và fail
+          # Đảm bảo task_mmu.c có khai báo/stub cho SUSFS_IS_INODE_OPEN_REDIRECT & SUSFS_IS_INODE_SUS_MAP
+          python3 - <<'PY'
+          from pathlib import Path
+          inc_dir = Path("kernel/common/include/linux")
+          headers = [h for h in ("susfs_def.h", "susfs.h") if (inc_dir / h).exists()]
+          header_text = "\n".join((inc_dir / h).read_text(errors="ignore") for h in headers)
+
+          mmu = Path("kernel/common/fs/proc/task_mmu.c")
+          src = mmu.read_text(errors="ignore")
+          changed = False
+
+          if "susfs.h" in header_text and "#include <linux/susfs.h>" not in src:
+              anchor = "#include <linux/susfs_def.h>\n"
+              if anchor in src:
+                  src = src.replace(anchor, anchor + "#include <linux/susfs.h>\n", 1)
+                  changed = True
+
+          stubs = []
+          for macro in ("SUSFS_IS_INODE_OPEN_REDIRECT", "SUSFS_IS_INODE_SUS_MAP"):
+              if macro in src and macro not in header_text:
+                  stubs.append(f"#ifndef {macro}\n#define {macro}(inode) (0)\n#endif")
+
+          if stubs:
+              block = "\n#ifdef CONFIG_KSU_SUSFS\n" + "\n".join(stubs) + "\n#endif\n"
+              anchor = "#include <linux/susfs_def.h>\n"
+              if anchor in src:
+                  src = src.replace(anchor, anchor + block, 1)
+                  changed = True
+              elif "#include <linux/fs.h>\n" in src:
+                  src = src.replace("#include <linux/fs.h>\n", "#include <linux/fs.h>\n" + block, 1)
+                  changed = True
+
+          if changed:
+              mmu.write_text(src)
+              print("Updated task_mmu.c SUSFS includes/stubs")
+          PY
+
+          # Nếu vẫn còn .rej khác thì in nội dung và fail
           REJS=$(find kernel/common -name '*.rej' | sort || true)
           if [ -n "$REJS" ]; then
             for r in $REJS; do
@@ -162,7 +199,6 @@ jobs:
           if [ -x tools/bazel ]; then
             tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
           else
-            # Fallback cho nhánh 5.15 cũ nếu không có Bazel wrapper
             BUILD_CONFIG=common/build.config.gki.aarch64 build/build.sh
             mkdir -p "$GITHUB_WORKSPACE/dist"
             cp out/android13-5.15/dist/Image "$GITHUB_WORKSPACE/dist/"
