@@ -38,8 +38,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p kernel && cd kernel
-          B="${{ inputs.kernel_branch }}"
-          repo init -u https://android.googlesource.com/kernel/manifest -b "$B" --depth=1
+          MANIFEST_URL="https://android.googlesource.com/kernel/manifest"
+          REQUESTED="${KERNEL_BRANCH:-common-android15-6.6}"
+          # Chuẩn hóa nếu người dùng nhập nhầm android15-6.6
+          CANDIDATES=("$REQUESTED")
+          if [[ "$REQUESTED" == android15-6.6* ]]; then
+            CANDIDATES+=("common-${REQUESTED}")
+          fi
+          BRANCH=""
+          for b in "${CANDIDATES[@]}"; do
+            if git ls-remote --heads "$MANIFEST_URL" "refs/heads/$b" | grep -q .; then
+              BRANCH="$b"
+              break
+            fi
+          done
+          if [ -z "$BRANCH" ]; then
+            echo "Không tìm thấy nhánh manifest khớp. Các nhánh android15-6.6 hiện có:"
+            git ls-remote --heads "$MANIFEST_URL" | grep -E 'android15-6\.6' || true
+            exit 1
+          fi
+          echo "Using manifest branch: $BRANCH"
+          repo init -u "$MANIFEST_URL" -b "$BRANCH" --depth=1
           repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle
           grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
       - name: SukiSU Nova (builtin)
