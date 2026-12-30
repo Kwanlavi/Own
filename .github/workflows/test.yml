@@ -1,0 +1,216 @@
+name: Build GKI android15-6.6.118
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_version:
+        description: "KSU_VERSION (số nguyên). Để trống = tự tính theo nhánh main của Nova"
+        required: false
+        default: ""
+        type: string
+      uname_r:
+        description: "Toàn bộ chuỗi uname -r (tối đa 64 ký tự)"
+        required: true
+        default: "6.6.118-android15-8-custom-4k"
+        type: string
+      nova_ref:
+        description: "Commit SukiSU Nova (nhánh builtin-new, có hỗ trợ SUSFS)"
+        required: true
+        default: "5a3ec4145059ed2c4f22c70a16a28a616e104c33"
+        type: string
+      susfs_ref:
+        description: "Commit susfs4ksu gki-android15-6.6 (f98f082 = v2.4.0)"
+        required: true
+        default: "f98f082"
+        type: string
+      nomount_ref:
+        description: "Commit/tag NoMount"
+        required: true
+        default: "cba19ac9199a06fb808a8bd1e4c2ca13a5d43e41"
+        type: string
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  MANIFEST_BRANCH: android15-6.6-2026-01   # bản phát hành GKI 6.6.118
+  AK3_NAME: AK3_A15-6.6.118
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      IN_KSU_VERSION: ${{ inputs.ksu_version }}
+      UNAME_R: ${{ inputs.uname_r }}
+      NOVA_REF: ${{ inputs.nova_ref }}
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+
+    steps:
+      - name: Kiểm tra đầu vào
+        run: |
+          [[ -z "$IN_KSU_VERSION" || "$IN_KSU_VERSION" =~ ^[0-9]+$ ]] || { echo "::error::KSU_VERSION phải là số"; exit 1; }
+          [[ "$UNAME_R" =~ ^6\.6\.118[A-Za-z0-9._+-]*$ && ${#UNAME_R} -le 64 ]] || { echo "::error::uname_r phải bắt đầu bằng 6.6.118, chỉ gồm A-Z a-z 0-9 . _ + -, tối đa 64 ký tự"; exit 1; }
+
+      - name: Dọn dung lượng và cài công cụ
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq git curl python3 zip rsync patch
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name ci
+          git config --global user.email ci@example.com
+          git config --global color.ui false
+
+      - name: Tải mã nguồn GKI
+        run: |
+          mkdir kernel && cd kernel
+          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "common-$MANIFEST_BRANCH"
+          if ! git ls-remote --exit-code https://android.googlesource.com/kernel/common "refs/heads/$MANIFEST_BRANCH" >/dev/null; then
+            sed -i "s#\"$MANIFEST_BRANCH\"#\"deprecated/$MANIFEST_BRANCH\"#g" .repo/manifests/default.xml
+          fi
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --fail-fast
+          SUB=$(sed -n 's/^SUBLEVEL = //p' common/Makefile)
+          [ "$SUB" = "118" ] || { echo "::error::Sublevel là $SUB, không phải 118"; exit 1; }
+
+      - name: Tích hợp SukiSU Nova
+        run: |
+          cd kernel/common
+          git clone https://github.com/SukiSU-Nova/SukiSU-Nova.git KernelSU
+          git -C KernelSU checkout "$NOVA_REF"
+          ln -s ../KernelSU/kernel drivers/kernelsu
+          echo 'obj-$(CONFIG_KSU) += kernelsu/' >> drivers/Makefile
+          sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+          if [ -n "$IN_KSU_VERSION" ]; then
+            VER="$IN_KSU_VERSION"
+          else
+            VER=$((30000 + $(git -C KernelSU rev-list --count origin/main) + 996))
+          fi
+          FULL="v3.0.0-$(git -C KernelSU rev-parse --short=8 HEAD)@builtin-new"
+          MK=KernelSU/kernel/Makefile
+          sed -i "s|^KSU_VERSION[[:space:]]*:=.*|KSU_VERSION := $VER|" "$MK"
+          sed -i "s|^KSU_VERSION_FULL[[:space:]]*:=.*|KSU_VERSION_FULL := $FULL|" "$MK"
+          grep -qx "KSU_VERSION := $VER" "$MK" || { echo "::error::Không ghi được KSU_VERSION"; exit 1; }
+          echo "KSU_VERSION_USED=$VER" >> "$GITHUB_ENV"
+
+      - name: Vá SUSFS
+        run: |
+          git clone -b gki-android15-6.6 https://gitlab.com/simonpunk/susfs4ksu.git
+          git -C susfs4ksu checkout "$SUSFS_REF"
+          P="$PWD/susfs4ksu/kernel_patches"
+          grep SUSFS_VERSION "$P/include/linux/susfs.h"
+          grep -q '"v2.4.0"' "$P/include/linux/susfs.h" || { echo "::error::susfs_ref này không phải v2.4.0"; exit 1; }
+          cd kernel/common
+          cp -r "$P"/fs/. fs/
+          cp -r "$P"/include/linux/. include/linux/
+          # Nhánh builtin-new đã tích hợp phần KernelSU, KHÔNG áp 10_enable_susfs_for_ksu.patch
+          patch -p1 --forward --fuzz=3 < "$P/50_add_susfs_in_gki-android15-6.6.patch" || {
+            echo "::error::Patch SUSFS bị reject, xem artifact rejects"; exit 1; }
+
+      - name: Tích hợp NoMount
+        run: |
+          cd kernel/common
+          curl -fsSL "https://raw.githubusercontent.com/maxsteeel/nomount/$NOMOUNT_REF/kernel/setup.sh" -o /tmp/nomount.sh
+          sh /tmp/nomount.sh "$NOMOUNT_REF"
+          test -f fs/nomount/nomount.c
+
+      - name: Cấu hình kernel và uname -r
+        run: |
+          cd kernel/common
+          {
+            echo CONFIG_KSU=y
+            echo CONFIG_NOMOUNT=y
+            echo CONFIG_KSU_SUSFS=y
+            for o in INLINE_HOOK SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG \
+                     HIDE_KSU_SUSFS_SYMBOLS SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT \
+                     SUS_MAP PRIORITY_UID_FILTER; do
+              echo "CONFIG_KSU_SUSFS_$o=y"
+            done
+          } >> arch/arm64/configs/gki_defconfig
+
+          # defconfig đã sửa tay nên bỏ bước so khớp savedefconfig
+          sed -i 's/check_defconfig//' build.config.gki
+          # bỏ danh sách protected exports (tránh lỗi Wi-Fi/Bluetooth) và strict KMI
+          sed -i '/"protected_exports_list"/d; /protected_module_names_list/d' BUILD.bazel
+          sed -i -E 's/("?kmi_symbol_list_strict_mode"?[[:space:]]*[:=][[:space:]]*)True/\1False/' BUILD.bazel
+
+          sed -i "s|^echo \"\${KERNELVERSION}.*|echo \"$UNAME_R\"|" scripts/setlocalversion
+          grep -qxF "echo \"$UNAME_R\"" scripts/setlocalversion || { echo "::error::Không sửa được setlocalversion"; exit 1; }
+
+      - name: Build
+        run: |
+          cd kernel
+          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/out"
+
+      - name: Xác minh kết quả
+        run: |
+          test -f out/Image
+          grep -aqF "Linux version $UNAME_R " out/Image || { echo "::error::uname -r trong Image không đúng"; exit 1; }
+          grep -qw susfs_init out/System.map || { echo "::error::SUSFS không có trong kernel"; exit 1; }
+          grep -qw nm_key_type out/System.map || { echo "::error::NoMount không có trong kernel"; exit 1; }
+
+      - name: Đóng gói AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/.git ak3/.github ak3/README.md
+          cat > ak3/anykernel.sh <<'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          ## osm0sis @ xda-developers
+
+          properties() { '
+          kernel.string=GKI android15-6.6.118 SukiSU Nova + SUSFS 2.4.0 + NoMount
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          case "$(uname -r)" in
+            6.6.*) ;;
+            *) abort "Chỉ dành cho thiết bị GKI kernel 6.6!";;
+          esac
+
+          split_boot;
+          flash_boot;
+          EOF
+          cp out/Image ak3/Image
+          {
+            echo "### $AK3_NAME"
+            echo "- uname -r: \`$UNAME_R\`"
+            echo "- KSU_VERSION: $KSU_VERSION_USED"
+            echo "- Nova: $NOVA_REF"
+            echo "- SUSFS: $SUSFS_REF (v2.4.0)"
+            echo "- NoMount: $NOMOUNT_REF"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Artifact tải về là AK3_A15-6.6.118.zip, flash trực tiếp được
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.AK3_NAME }}
+          path: ak3/
+
+      - name: Upload file reject khi lỗi
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: kernel/common/**/*.rej
+          if-no-files-found: ignore
