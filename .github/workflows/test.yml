@@ -1,174 +1,214 @@
-name: Build GKI a15-6.6.118 test
+name: GKI A15-6.6.118 Test
 
 on:
   workflow_dispatch:
     inputs:
+      kernel_branch:
+        description: "Nhánh manifest GKI (vd: common-android15-6.6)"
+        required: true
+        default: "common-android15-6.6"
+      expected_sublevel:
+        description: "SUBLEVEL cần có (118 = 6.6.118). Để trống = không kiểm tra"
+        required: false
+        default: "118"
+      device:
+        description: "Codename thiết bị (AnyKernel3 device.name1)"
+        required: true
       sukisu_ref:
-        description: "Nhánh/tag SukiSU (trống = main, lấy bản mới nhất)"
+        description: "Tag/branch/commit SukiSU. Để trống = release mới nhất"
         required: false
         default: ""
-      susfs_branch:
-        description: "Nhánh SUSFS (trống = gki-android15-6.6)"
+      susfs_ref:
+        description: "Branch/tag/commit SUSFS. Để trống = branch gki-android15-6.6 mới nhất"
         required: false
         default: ""
       nomount_ref:
-        description: "Nhánh/tag NoMount (trống = nhánh mặc định)"
+        description: "Branch/tag/commit NoMount. Để trống = branch mặc định mới nhất"
         required: false
         default: ""
-      create_release:
-        description: "Tạo GitHub Release"
-        type: boolean
-        default: true
 
 env:
-  # ===== KHOÁ PHIÊN BẢN KERNEL – KHÔNG ĐỔI =====
-  KERNEL_REPO: https://android.googlesource.com/kernel/common
-  KERNEL_TAG: android15-6.6.118
-  KERNEL_SUBLEVEL: "118"
-  # =============================================
-  CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
-  CLANG_BRANCH: main-kernel-build-2024
-  SUKISU_REPO: https://github.com/SukiSU-Ultra/SukiSU-Ultra.git
-  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3.git
-  NOMOUNT_REPO: ${{ vars.NOMOUNT_REPO }}
-  LOCALVER: "-gki-sukisu-susfs-nomount"
+  SUKISU_REPO: "https://github.com/SukiSU-Nova/SukiSU-Nova.git"
+  SUSFS_REPO: "https://gitlab.com/simonpunk/susfs4ksu.git"
+  SUSFS_BRANCH: "gki-android15-6.6"
+  SUSFS_PATCH_PATTERN: "android15-6.6"
+  NOMOUNT_REPO: "https://github.com/maxsteeel/nomount.git"
+  AK3_REPO: "https://github.com/osm0sis/AnyKernel3.git"
+  MANIFEST_URL: "https://android.googlesource.com/kernel/manifest"
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 360
     permissions:
-      contents: write
+      contents: read
+
     steps:
-      - name: Cài công cụ build
+      - name: Giải phóng dung lượng đĩa
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: true
+
+      - name: Cài đặt công cụ
         run: |
+          set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y git curl zip bc bison flex libssl-dev libelf-dev \
-            make python3 rsync cpio lz4 xz-utils gzip
+          sudo apt-get install -y git curl zip unzip rsync python3 bc bison flex libssl-dev libelf-dev jq
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
 
-      - name: Chốt phiên bản thành phần (trống = bản mới nhất)
+      - name: Xác định phiên bản mới nhất
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IN_SUKI: ${{ inputs.sukisu_ref }}
-          IN_SUSFS: ${{ inputs.susfs_branch }}
+          IN_SUSFS: ${{ inputs.susfs_ref }}
           IN_NOMOUNT: ${{ inputs.nomount_ref }}
+          IN_DEVICE: ${{ inputs.device }}
         run: |
-          SUKI_REF="${IN_SUKI:-main}"
-          SUSFS_BR="${IN_SUSFS:-gki-android15-6.6}"
-
-          SUKI_SHA=$(git ls-remote "$SUKISU_REPO" "refs/heads/$SUKI_REF" "refs/tags/$SUKI_REF" | head -n1 | cut -c1-7)
-          [ -n "$SUKI_SHA" ] || { echo "::error::Không tìm thấy SukiSU ref $SUKI_REF"; exit 1; }
-
-          SUSFS_SHA=$(git ls-remote "$SUSFS_REPO" "refs/heads/$SUSFS_BR" | head -n1 | cut -c1-7)
-          [ -n "$SUSFS_SHA" ] || { echo "::error::Không tìm thấy nhánh SUSFS $SUSFS_BR"; exit 1; }
-
-          {
-            echo "SUKI_REF=$SUKI_REF"
-            echo "SUKI_SHA=$SUKI_SHA"
-            echo "SUSFS_BR=$SUSFS_BR"
-            echo "SUSFS_SHA=$SUSFS_SHA"
-            echo "NOMOUNT_REF=$IN_NOMOUNT"
-          } >> "$GITHUB_ENV"
-
-      - name: Tải kernel GKI (khoá android15-6.6.118)
-        run: |
-          git clone --depth 1 --branch "$KERNEL_TAG" "$KERNEL_REPO" kernel
-          SUB=$(grep -m1 '^SUBLEVEL' kernel/Makefile | awk '{print $3}')
-          if [ "$SUB" != "$KERNEL_SUBLEVEL" ]; then
-            echo "::error::SUBLEVEL=$SUB, yêu cầu $KERNEL_SUBLEVEL"; exit 1
+          set -euo pipefail
+          if [ -z "$IN_SUKI" ]; then
+            IN_SUKI=$(gh api repos/SukiSU-Ultra/SukiSU-Ultra/releases/latest --jq .tag_name 2>/dev/null || true)
+            [ -z "$IN_SUKI" ] && IN_SUKI=$(git ls-remote "$SUKISU_REPO" HEAD | cut -f1)
           fi
-          echo "KERNEL_SHA=$(git -C kernel rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          {
+            echo "SUKI_REF=$IN_SUKI"
+            echo "SUSFS_REF=${IN_SUSFS:-$SUSFS_BRANCH}"
+            echo "NOMOUNT_REF=$IN_NOMOUNT"
+            echo "DEVICE=$IN_DEVICE"
+          } >> "$GITHUB_ENV"
+          echo "SukiSU: $IN_SUKI"
 
-      - name: Tải clang đúng theo build.config.constants
+      - name: Tải SUSFS và NoMount
         run: |
-          git clone --depth 1 -b "$CLANG_BRANCH" "$CLANG_REPO" clang-src
-          CV=$(grep -oP '^CLANG_VERSION=\K\S+' kernel/build.config.constants | tr -d '"' || true)
-          [ -n "$CV" ] || { echo "::error::Không đọc được CLANG_VERSION"; exit 1; }
-          CLANG_DIR="$GITHUB_WORKSPACE/clang-src/clang-$CV"
-          [ -d "$CLANG_DIR" ] || { echo "::error::Không thấy $CLANG_DIR"; exit 1; }
-          echo "CLANG_DIR=$CLANG_DIR" >> "$GITHUB_ENV"
+          set -euo pipefail
+          git clone "$SUSFS_REPO" susfs
+          git -C susfs checkout "$SUSFS_REF"
+          echo "SUSFS_SHA=$(git -C susfs rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
 
-      - name: Tích hợp SukiSU
-        working-directory: kernel
+          git clone "$NOMOUNT_REPO" nomount
+          if [ -n "$NOMOUNT_REF" ]; then git -C nomount checkout "$NOMOUNT_REF"; fi
+          echo "NOMOUNT_SHA=$(git -C nomount rev-parse --short=8 HEAD)" >> "$GITHUB_ENV"
+
+      - name: Sync source GKI
+        env:
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
         run: |
+          set -euo pipefail
+          mkdir -p kernel && cd kernel
+          repo init --depth=1 --no-clone-bundle -u "$MANIFEST_URL" -b "$KERNEL_BRANCH"
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle --force-sync
+
+      - name: Kiểm tra phiên bản kernel
+        env:
+          EXPECTED: ${{ inputs.expected_sublevel }}
+          KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+        run: |
+          set -euo pipefail
+          VER=$(grep -m1 '^VERSION' kernel/common/Makefile | awk '{print $3}')
+          PL=$(grep -m1 '^PATCHLEVEL' kernel/common/Makefile | awk '{print $3}')
+          SUB=$(grep -m1 '^SUBLEVEL' kernel/common/Makefile | awk '{print $3}')
+          KVER="$VER.$PL.$SUB"
+          echo "KERNEL_VERSION=$KVER" >> "$GITHUB_ENV"
+          echo "KERNEL_BRANCH=$KERNEL_BRANCH" >> "$GITHUB_ENV"
+          echo "Kernel: $KVER"
+          if [ -n "$EXPECTED" ] && [ "$SUB" != "$EXPECTED" ]; then
+            echo "::error::Nhánh hiện là $KVER, không phải 6.6.$EXPECTED. Hãy đổi kernel_branch."
+            exit 1
+          fi
+
+      - name: Tích hợp SukiSU Ultra
+        working-directory: kernel/common
+        run: |
+          set -euo pipefail
           curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/${SUKI_REF}/kernel/setup.sh" \
             | bash -s "$SUKI_REF"
 
       - name: Áp patch SUSFS
+        working-directory: kernel/common
         run: |
-          git clone --depth 1 -b "$SUSFS_BR" "$SUSFS_REPO" susfs
-          P=$(ls susfs/kernel_patches/*.patch | grep 'android15-6\.6' | head -n1)
-          [ -n "$P" ] || { echo "::error::Không thấy patch SUSFS cho android15-6.6"; exit 1; }
-          cp -v susfs/kernel_patches/fs/* kernel/fs/
-          cp -v susfs/kernel_patches/include/linux/* kernel/include/linux/
-          cd kernel && patch -p1 --forward --no-backup-if-mismatch < "../$P"
+          set -euo pipefail
+          PATCH=$(ls "$GITHUB_WORKSPACE"/susfs/kernel_patches/*.patch | grep -i "$SUSFS_PATCH_PATTERN" | head -n1 || true)
+          if [ -z "$PATCH" ]; then
+            echo "::error::Không tìm thấy patch SUSFS khớp $SUSFS_PATCH_PATTERN"
+            exit 1
+          fi
+          echo "Patch SUSFS: $PATCH"
+          patch -p1 --forward --dry-run < "$PATCH"
+          patch -p1 --forward < "$PATCH"
 
-      - name: Áp patch NoMount
+      - name: Áp patch NoMount (nếu có)
+        working-directory: kernel/common
         run: |
-          if [ -z "$NOMOUNT_REPO" ]; then
-            echo "::warning::Chưa đặt vars.NOMOUNT_REPO, bỏ qua NoMount"
-            echo "NOMOUNT_SHA=none" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          if [ -n "$NOMOUNT_REF" ]; then
-            git clone --depth 1 -b "$NOMOUNT_REF" "$NOMOUNT_REPO" nomount
-          else
-            git clone --depth 1 "$NOMOUNT_REPO" nomount
-          fi
-          echo "NOMOUNT_SHA=$(git -C nomount rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          cd kernel
-          for p in $(find ../nomount -name '*.patch' | sort); do
+          set -euo pipefail
+          shopt -s nullglob
+          for p in "$GITHUB_WORKSPACE"/nomount/kernel_patches/*.patch "$GITHUB_WORKSPACE"/nomount/*.patch; do
             echo "Áp $p"
-            patch -p1 --forward --no-backup-if-mismatch < "$p"
+            patch -p1 --forward < "$p"
           done
 
-      - name: Cấu hình & build Image
-        working-directory: kernel
+      - name: Bật cấu hình KernelSU / SUSFS
         run: |
-          export PATH="$CLANG_DIR/bin:$PATH"
-          MK="O=out ARCH=arm64 LLVM=1 LLVM_IAS=1"
-          make $MK gki_defconfig
-          cat > ../ksu.fragment <<EOF
+          set -euo pipefail
+          cat >> kernel/common/arch/arm64/configs/gki_defconfig <<'EOF'
           CONFIG_KSU=y
           CONFIG_KSU_SUSFS=y
-          CONFIG_KPROBES=y
-          CONFIG_HAVE_KPROBES=y
-          CONFIG_KPROBE_EVENTS=y
-          CONFIG_LOCALVERSION_AUTO=n
-          CONFIG_LOCALVERSION="$LOCALVER"
           EOF
-          scripts/kconfig/merge_config.sh -m -O out out/.config ../ksu.fragment
-          make $MK olddefconfig
-          make $MK -j"$(nproc)" Image
-          gzip -9 -c out/arch/arm64/boot/Image > "$GITHUB_WORKSPACE/Image.gz"
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          tools/bazel run --config=fast //common:kernel_aarch64_dist -- --dist_dir="$PWD/out/dist"
+          ls -lh out/dist/Image
 
       - name: Đóng gói AnyKernel3
         run: |
-          git clone --depth 1 "$ANYKERNEL_REPO" anykernel
-          rm -rf anykernel/.git
-          cp Image.gz anykernel/
-          cat > anykernel/build-info.txt <<EOF
-          kernel:   $KERNEL_TAG ($KERNEL_SHA)
-          sukisu:   $SUKI_REF ($SUKI_SHA)
-          susfs:    $SUSFS_BR ($SUSFS_SHA)
-          nomount:  ${NOMOUNT_REF:-default} ($NOMOUNT_SHA)
-          built:    $(date -u +%Y-%m-%dT%H:%MZ)
+          set -euo pipefail
+          git clone --depth=1 "$AK3_REPO" ak3
+          rm -rf ak3/.git
+          cp kernel/out/dist/Image ak3/
+          sed -i "s/^device.name1=.*/device.name1=${DEVICE}/" ak3/anykernel.sh
+
+          # NoMount: nếu repo có thư mục anykernel/ thì chép thẳng vào gói
+          if [ -d nomount/anykernel ]; then
+            cp -r nomount/anykernel/. ak3/
+          fi
+
+          cat > ak3/versions.txt <<EOF
+          Kernel: $KERNEL_VERSION
+          Branch: $KERNEL_BRANCH
+          SukiSU: $SUKI_REF
+          SUSFS: $SUSFS_BRANCH@$SUSFS_SHA
+          NoMount: $NOMOUNT_SHA
+          Build: $(date -u +%F_%H%M)
           EOF
-          NAME="GKI-a15-6.6.118_sukisu-${SUKI_SHA}_susfs-${SUSFS_SHA}_nomount-${NOMOUNT_SHA}_$(date +%Y%m%d)"
-          (cd anykernel && zip -r9 "$GITHUB_WORKSPACE/$NAME.zip" . -x '*.git*')
-          echo "RELTAG=gki-a15-6.6.118-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+          SAFE_SUKI=$(echo "$SUKI_REF" | tr '/' '_' | cut -c1-12)
+          NAME="AK3-GKI-${KERNEL_VERSION}-${DEVICE}-SukiSU-${SAFE_SUKI}-SUSFS-${SUSFS_SHA}-NoMount-${NOMOUNT_SHA}-$(date -u +%Y%m%d).zip"
+          (cd ak3 && zip -r9 "$GITHUB_WORKSPACE/$NAME" . -x '.git*')
+          echo "ZIP_NAME=$NAME" >> "$GITHUB_ENV"
+
+      - name: Tóm tắt phiên bản
+        run: |
+          {
+            echo "## Build xong"
+            echo "- Kernel: \`$KERNEL_VERSION\` (\`$KERNEL_BRANCH\`)"
+            echo "- SukiSU: \`$SUKI_REF\`"
+            echo "- SUSFS: \`$SUSFS_BRANCH@$SUSFS_SHA\`"
+            echo "- NoMount: \`$NOMOUNT_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: gki-a15-6.6.118
-          path: "*.zip"
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
           retention-days: 14
-
-      - name: Tạo GitHub Release
-        if: ${{ inputs.create_release }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.RELTAG }}
-          name: GKI a15-6.6.118 (SukiSU ${{ env.SUKI_SHA }} / SUSFS ${{ env.SUSFS_SHA }})
-          files: "*.zip"
