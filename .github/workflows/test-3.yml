@@ -1,0 +1,167 @@
+name: GKI 6.6.118 SukiNova uname-v2
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "Nhánh manifest/LTS GKI (vd: android15-6.6)"
+        default: android15-6.6
+      susfs_ref:
+        description: "Nhánh/commit/tag susfs4ksu"
+        default: gki-android15-6.6
+      nomount_ref:
+        description: "Tag/nhánh NoMount"
+        default: v2.4.1
+      susfs_patch_file:
+        description: "File patch trong kernel_patches"
+        default: 50_add_susfs_in_gki-android15-6.6.patch
+      kernel_tag:
+        description: "Tag gắn vào localversion (để trống nếu giữ mặc định)"
+        default: custom
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      SUSFS_PATCH_FILE: ${{ inputs.susfs_patch_file }}
+      KSU_VERSION_FULL: 3.0.0-tama@builtin
+      KERNEL_TAG: ${{ inputs.kernel_tag }}
+    steps:
+      - name: Dọn đĩa và cài công cụ
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            repo zip patch curl git ca-certificates
+      - name: Tải source GKI (LTS mới nhất)
+        run: |
+          set -euo pipefail
+          mkdir -p kernel && cd kernel
+          B="${{ inputs.kernel_branch }}"
+          repo init -u https://android.googlesource.com/kernel/manifest -b "$B" --depth=1
+          repo sync -c -j"$(nproc)" --no-tags --no-clone-bundle
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' common/Makefile
+      - name: SukiSU Nova (builtin)
+        run: |
+          set -euo pipefail
+          cd kernel
+          rm -rf KernelSU common/drivers/kernelsu
+          git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
+          ln -sfn ../../../KernelSU/kernel common/drivers/kernelsu
+          grep -qxF 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
+            echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
+          grep -qxF 'source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig || \
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+          VER=241009
+          SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
+          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" KernelSU/kernel/Makefile
+          echo "KSU $VER ($SHA)" | tee -a ../versions.txt
+      - name: Patch SUSFS & kiểm tra .rej
+        run: |
+          set -euo pipefail
+          rm -rf susfs4ksu
+          git clone --filter=blob:none --no-checkout https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          git -C susfs4ksu checkout "$SUSFS_REF"
+          P="$PWD/susfs4ksu/kernel_patches"
+          PATCH_PATH="$P/$SUSFS_PATCH_FILE"
+          test -f "$PATCH_PATH"
+          cp -r "$P/fs/." kernel/common/fs/
+          cp -r "$P/include/linux/." kernel/common/include/linux/
+          (
+            cd kernel/common
+            patch -p1 --forward --fuzz=2 < "$PATCH_PATH"
+          )
+          test -z "$(find kernel/common -name '*.rej' -print -quit)"
+          SUSFS_VER=$(grep -m1 '#define SUSFS_VERSION' kernel/common/include/linux/susfs.h || echo "SUSFS_VERSION unknown")
+          echo "$SUSFS_VER" | tee -a versions.txt
+      - name: Thêm NoMount (built-in)
+        run: |
+          set -euo pipefail
+          rm -rf nomount
+          git clone https://github.com/maxsteeel/nomount nomount
+          git -C nomount checkout "$NOMOUNT_REF"
+          mkdir -p kernel/common/fs/nomount
+          cp -r nomount/kernel/src/. kernel/common/fs/nomount/
+          N=$(git -C nomount rev-list --count HEAD)
+          DESCRIBE=$(git -C nomount describe --tags --always 2>/dev/null || echo "$NOMOUNT_REF")
+          grep -q 'NOMOUNT_COMMIT_COUNT' kernel/common/fs/nomount/Makefile || \
+            echo "ccflags-y += -DNOMOUNT_COMMIT_COUNT=\\\"$N\\\"" >> kernel/common/fs/nomount/Makefile
+          grep -qxF 'obj-$(CONFIG_NOMOUNT) += nomount/' kernel/common/fs/Makefile || \
+            echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> kernel/common/fs/Makefile
+          grep -qxF 'source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig || \
+            sed -i '$i source "fs/nomount/Kconfig"' kernel/common/fs/Kconfig
+          echo "NoMount $DESCRIBE ($N)" >> versions.txt
+      - name: Cấu hình defconfig & Bazel
+        run: |
+          set -euo pipefail
+          cd kernel/common
+          for cfg in CONFIG_KSU=y CONFIG_KSU_SUSFS=y CONFIG_NOMOUNT=y; do
+            grep -qxF "$cfg" arch/arm64/configs/gki_defconfig || echo "$cfg" >> arch/arm64/configs/gki_defconfig
+          done
+          sed -i 's/check_defconfig//' build.config.gki
+          rm -f android/abi_gki_protected_exports_*
+          sed -i '/protected_exports_list/d; s/"kmi_symbol_list_strict_mode": True/"kmi_symbol_list_strict_mode": False/' BUILD.bazel
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          cd kernel
+          if [ -n "${KERNEL_TAG}" ]; then
+            grep -rl 'maybe-dirty' build/kernel common/scripts | xargs -r sed -i "s/maybe-dirty/${KERNEL_TAG}/g"
+          fi
+          tools/bazel run --lto=thin //common:kernel_aarch64_dist -- --destdir="$GITHUB_WORKSPACE/dist"
+      - name: Đóng gói AnyKernel3
+        run: |
+          set -euo pipefail
+          # Đọc version thực tế từ dist/Image (không ép cứng 6.6.118)
+          LINUX_VER="$(grep -a -m1 -oE 'Linux version 6\.6\.[0-9]+[^[:space:]]*' dist/Image || true)"
+          echo "$LINUX_VER"
+          test -n "$LINUX_VER"
+          KVER="$(echo "$LINUX_VER" | awk '{print $3}')"
+          KBASE="$(echo "$KVER" | grep -oE '^6\.6\.[0-9]+' || true)"
+          test -n "$KBASE"
+          if [ -n "${KERNEL_TAG:-}" ]; then
+            grep -aq "${KBASE}-android15-8-${KERNEL_TAG}" dist/Image || \
+              echo "::warning::Không thấy chuỗi ${KBASE}-android15-8-${KERNEL_TAG} trong dist/Image, kiểm tra log LINUX_VER."
+          fi
+          git clone --depth 1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3 ak3
+          cp dist/Image ak3/
+          if [ -f versions.txt ]; then
+            cp versions.txt ak3/
+          fi
+          rm -rf ak3/.git
+          if [ -f ak3/anykernel.sh ]; then
+            sed -i "s/kernel\.string=.*/kernel.string=AK3-${KBASE}-SukiSUNova-SUSFS-NoMount/" ak3/anykernel.sh || true
+          fi
+          mkdir -p out
+          ZIP_NAME="AK3-android15-${KBASE}.zip"
+          (cd ak3 && zip -r9 "../out/${ZIP_NAME}" .)
+          if [ -f versions.txt ]; then
+            cp versions.txt out/
+          fi
+          {
+            echo "KVER=${KVER}"
+            echo "KBASE=${KBASE}"
+            echo "ZIP_NAME=${ZIP_NAME}"
+          } >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AK3_A15-6.6
+          path: out/
+      - name: Lưu lỗi patch khi fail
+        if: failure()
+        run: |
+          set -euo pipefail
+          mkdir -p fail_logs
+          find kernel/common -name '*.rej' -exec cp --parents {} fail_logs/ \; || true
+          cp versions.txt fail_logs/ 2>/dev/null || true
+        continue-on-error: true
+      - name: Upload lỗi patch khi fail
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rejects
+          path: fail_logs/
+          if-no-files-found: ignore
