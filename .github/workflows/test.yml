@@ -1,4 +1,4 @@
-name: Build GKI a15-6.6.118 (SukiSU + SUSFS + NoMount)
+name: Build GKI a15-6.6.118 test
 
 on:
   workflow_dispatch:
