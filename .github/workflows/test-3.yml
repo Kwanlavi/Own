@@ -67,14 +67,31 @@ jobs:
           cd kernel
           rm -rf KernelSU common/drivers/kernelsu
           git clone --depth=1 -b builtin https://github.com/SukiSU-Nova/SukiSU-Nova KernelSU
-          ln -sfn ../../../KernelSU/kernel common/drivers/kernelsu
+
+          if [ -f KernelSU/kernel/Kconfig ]; then
+            SRC_DIR="KernelSU/kernel"
+          elif [ -f KernelSU/Kconfig ]; then
+            SRC_DIR="KernelSU"
+          else
+            echo "Không tìm thấy Kconfig trong SukiSU-Nova"
+            find KernelSU -maxdepth 3 -name Kconfig
+            exit 1
+          fi
+
+          mkdir -p common/drivers/kernelsu
+          cp -r "${SRC_DIR}/." common/drivers/kernelsu/
+          test -f common/drivers/kernelsu/Kconfig
+
           grep -qxF 'obj-$(CONFIG_KSU) += kernelsu/' common/drivers/Makefile || \
             echo 'obj-$(CONFIG_KSU) += kernelsu/' >> common/drivers/Makefile
           grep -qxF 'source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig || \
             sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' common/drivers/Kconfig
+
           VER=241009
           SHA=$(git -C KernelSU rev-parse --short=8 HEAD)
-          sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" KernelSU/kernel/Makefile
+          if [ -f "${SRC_DIR}/Makefile" ]; then
+            sed -i "s|^KSU_VERSION  *:=.*|KSU_VERSION := $VER|; s|^KSU_VERSION_FULL  *:=.*|KSU_VERSION_FULL := $KSU_VERSION_FULL|" "${SRC_DIR}/Makefile"
+          fi
           echo "KSU $VER ($SHA)" | tee -a ../versions.txt
       - name: Patch SUSFS & kiểm tra .rej
         run: |
