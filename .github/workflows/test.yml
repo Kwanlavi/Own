@@ -1,4 +1,4 @@
-name: Build GKI android15-6.6.118
+name: Build GKI android15-6.6.118 - beta
 
 on:
   workflow_dispatch:
