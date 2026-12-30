@@ -1,4 +1,4 @@
-name: GKI 6.6.118 SukiNova uname-v2
+name: GKI 6.6.118 SukiNova uname-v3
 on:
   workflow_dispatch:
     inputs:
