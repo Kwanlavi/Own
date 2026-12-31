@@ -3,28 +3,23 @@ name: Build GKI android15-6.6 LTS (FinaSU + SUSFS + NoMount)
 on:
   workflow_dispatch:
     inputs:
+      kernel_branch:
+        description: "Nhánh manifest AOSP"
+        default: "common-android15-6.6-lts"
       finasu_ref:
-        description: "FinaSU branch/tag/SHA (trống = nhánh mặc định, mới nhất)"
+        description: "FinaSU: branch/tag (trống = nhánh mặc định)"
         default: ""
       nomount_ref:
-        description: "NoMount branch/tag/SHA (trống = nhánh mặc định, mới nhất)"
+        description: "NoMount: branch/tag (trống = nhánh mặc định)"
         default: ""
       susfs_ref:
-        description: "susfs4ksu branch/tag/SHA"
+        description: "SUSFS: branch"
         default: "gki-android15-6.6"
-      hook:
-        description: "Kiểu hook của KernelSU"
-        type: choice
-        options: [inline, tracepoint]
-        default: inline
       lto:
-        description: "LTO (full cần rất nhiều RAM)"
+        description: "LTO"
         type: choice
         options: [thin, full]
         default: thin
-      suffix:
-        description: "Hậu tố tên kernel"
-        default: "kwanlavi"
       release:
         description: "Tạo GitHub Release"
         type: boolean
@@ -33,268 +28,264 @@ on:
 permissions:
   contents: write
 
-env:
-  KERNEL_BRANCH: android15-6.6-lts
-  AOSP: https://android.googlesource.com
-  CCACHE_DIR: ${{ github.workspace }}/.ccache
-
 jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
+    env:
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      FINASU_REF: ${{ inputs.finasu_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      SUSFS_REF: ${{ inputs.susfs_ref }}
+      LTO: ${{ inputs.lto }}
+    defaults:
+      run:
+        shell: bash
 
     steps:
-      - name: Dọn đĩa và tạo swap
+      - name: Giải phóng ổ đĩa và thêm swap
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo swapoff -a || true
+          sudo swapoff -a
           sudo rm -f /swapfile /mnt/swapfile
-          sudo fallocate -l 16G /mnt/swapfile
-          sudo chmod 600 /mnt/swapfile
-          sudo mkswap /mnt/swapfile
-          sudo swapon /mnt/swapfile
+          sudo fallocate -l 16G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          df -h /
 
-      - name: Cài gói cần thiết
+      - name: Cài dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libelf-dev dwarves cpio \
-            ccache zstd lz4 kmod rsync zip python3
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev dwarves cpio rsync \
+            zip lz4 zstd python3 curl git patch
+          mkdir -p "$HOME/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          git config --global color.ui false
 
-      - name: Tải kernel, AnyKernel3 và các addon
-        env:
-          FINASU_REF: ${{ inputs.finasu_ref }}
-          NOMOUNT_REF: ${{ inputs.nomount_ref }}
-          SUSFS_REF: ${{ inputs.susfs_ref }}
+      - name: Tải kernel GKI và clang
         run: |
-          set -euo pipefail
-          git clone --depth=1 -b "$KERNEL_BRANCH" "$AOSP/kernel/common" common
+          mkdir kernel && cd kernel
+          repo init --depth=1 -u https://android.googlesource.com/kernel/manifest -b "$KERNEL_BRANCH"
+          repo sync -c -j8 --no-tags --no-clone-bundle --fail-fast \
+            common prebuilts/clang/host/linux-x86
 
-          # Clone đầy đủ: số phiên bản KSU được tính từ số commit
-          git clone https://github.com/LyraVoid/FinaSU.git FinaSU
-          [ -z "$FINASU_REF" ] || git -C FinaSU checkout "$FINASU_REF"
-
-          git clone https://github.com/maxsteeel/nomount NoMount
-          [ -z "$NOMOUNT_REF" ] || git -C NoMount checkout "$NOMOUNT_REF"
-
-          git clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
-          git -C susfs4ksu checkout "$SUSFS_REF"
-
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
-
-      - name: Tải clang đúng phiên bản theo manifest AOSP
+      - name: Tải FinaSU, SUSFS, NoMount (mới nhất)
         run: |
-          set -euo pipefail
-          CLANG_VERSION=$(sed -n 's/^CLANG_VERSION=//p' common/build.config.constants)
-          curl -fsSL "$AOSP/kernel/manifest/+/refs/heads/common-$KERNEL_BRANCH/default.xml?format=TEXT" \
-            | base64 -d > manifest.xml
-          REV=$(python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          root = ET.parse("manifest.xml").getroot()
-          for p in root.findall("project"):
-              if p.get("path") == "prebuilts/clang/host/linux-x86":
-                  print(p.get("revision") or root.find("default").get("revision"))
-                  break
-          PY
-          )
-          echo "clang-$CLANG_VERSION @ $REV"
-          git init -q clang
-          cd clang
-          git remote add origin "$AOSP/platform/prebuilts/clang/host/linux-x86"
-          git sparse-checkout set "clang-$CLANG_VERSION"
-          git fetch -q --depth=1 --filter=blob:none origin "$REV"
-          git checkout -q FETCH_HEAD
-          test -x "clang-$CLANG_VERSION/bin/clang"
-          echo "$PWD/clang-$CLANG_VERSION/bin" >> "$GITHUB_PATH"
+          clone() { # url dir ref
+            git clone "$1" "$2"
+            if [ -n "$3" ]; then git -C "$2" checkout "$3"; fi
+            echo "$2: $(git -C "$2" rev-parse --abbrev-ref HEAD) $(git -C "$2" log -1 --format='%h %cs %s')"
+          }
+          clone https://github.com/LyraVoid/FinaSU.git FinaSU "$FINASU_REF"
+          clone https://github.com/maxsteeel/nomount.git NoMount "$NOMOUNT_REF"
+          clone https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu "$SUSFS_REF"
 
-      - name: Lấy chữ ký manager FinaSU từ bản release mới nhất
+      - name: Lấy chữ ký manager từ bản FinaSU mới nhất
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          gh release download -R LyraVoid/FinaSU -p '*release.apk' -O manager.apk
-          cat > apksig.py <<'PY'
+          mkdir manager
+          gh release download -R LyraVoid/FinaSU -p '*release.apk' -D manager
+          cat > apksig.py << 'EOF'
           import hashlib, struct, sys
 
           data = open(sys.argv[1], "rb").read()
           eocd = data.rfind(b"PK\x05\x06")
           cd = struct.unpack_from("<I", data, eocd + 16)[0]
-          assert data[cd - 16:cd] == b"APK Sig Block 42", "APK khong co chu ky v2"
+          assert data[cd - 16:cd] == b"APK Sig Block 42", "APK không có chữ ký v2"
           size = struct.unpack_from("<Q", data, cd - 24)[0]
           pos = cd - size
           while pos < cd - 24:
-              n, ident = struct.unpack_from("<QI", data, pos)
-              if ident == 0x7109871A:
-                  v = data[pos + 12:pos + 8 + n]
-                  off = 12
-                  off += 4 + struct.unpack_from("<I", v, off)[0]
-                  off += 4
-                  length = struct.unpack_from("<I", v, off)[0]
-                  cert = v[off + 4:off + 4 + length]
-                  print(f"0x{len(cert):04x} {hashlib.sha256(cert).hexdigest()}")
-                  sys.exit(0)
-              pos += 8 + n
-          sys.exit("khong tim thay khoi chu ky v2")
-          PY
-          SIG=$(python3 apksig.py manager.apk)
-          read -r SIZE HASH <<< "$SIG"
-          echo "KSU_SIZE=$SIZE" >> "$GITHUB_ENV"
-          echo "KSU_HASH=$HASH" >> "$GITHUB_ENV"
-          echo "Chữ ký manager: $SIZE $HASH"
+              length, block_id = struct.unpack_from("<QI", data, pos)
+              if block_id == 0x7109871A:
+                  p = pos + 12 + 8  # signers length, signer length
+                  p += 4            # signed data length
+                  p += 4 + struct.unpack_from("<I", data, p)[0]  # digests
+                  p += 4            # certificates length
+                  n = struct.unpack_from("<I", data, p)[0]
+                  cert = data[p + 4:p + 4 + n]
+                  print(f"KSU_EXPECTED_SIZE=0x{n:x}")
+                  print(f"KSU_EXPECTED_HASH={hashlib.sha256(cert).hexdigest()}")
+                  break
+              pos += 8 + length
+          else:
+              sys.exit("Không tìm thấy khối chữ ký v2")
+          EOF
+          apk=$(ls manager/*.apk | head -n1)
+          python3 apksig.py "$apk" | tee sig.env
+          cat sig.env >> "$GITHUB_ENV"
 
-      - name: Gắn FinaSU, NoMount và patch SUSFS
+      - name: Patch SUSFS
         run: |
-          set -euo pipefail
-          sh FinaSU/kernel/setup.sh --dir "$PWD/FinaSU"
-
-          # setup.sh của NoMount mặc định lấy tag mới nhất, nên truyền SHA đang checkout
-          NM_SHA=$(git -C NoMount rev-parse HEAD)
-          sh NoMount/kernel/setup.sh "$NM_SHA"
-
           P="$PWD/susfs4ksu/kernel_patches"
-          cp -v "$P"/fs/* common/fs/
-          cp -v "$P"/include/linux/* common/include/linux/
-          # KHÔNG áp 10_enable_susfs_for_ksu.patch: FinaSU đã có sẵn phần này
-          cd common
-          patch -p1 --forward --fuzz=3 < "$P/50_add_susfs_in_gki-$KERNEL_BRANCH_BASE.patch"
-        env:
-          KERNEL_BRANCH_BASE: android15-6.6
-
-      - name: Đặt tên phiên bản và commit (tránh -dirty)
-        env:
-          SUFFIX: ${{ inputs.suffix }}
-        run: |
-          set -euo pipefail
-          cd common
-          KMI=$(cat build.config.constants build.config.common | sed -n 's/^KMI_GENERATION=//p' | head -1)
-          TAIL="-android15-${KMI:-8}${SUFFIX:+-$SUFFIX}-4k"
-          if grep -qF 'echo "$(KERNELVERSION)$$(' Makefile; then
-            printf '#!/bin/sh\necho "%s"\n' "$TAIL" > scripts/setlocalversion
-          else
-            printf '#!/bin/sh\necho "${KERNELVERSION}%s"\n' "$TAIL" > scripts/setlocalversion
+          cd kernel/common
+          cp -v "$P"/fs/* fs/
+          cp -v "$P"/include/linux/* include/linux/
+          if ! patch -p1 --forward --fuzz=3 < "$P/50_add_susfs_in_gki-android15-6.6.patch"; then
+            echo "::error::Patch SUSFS bị reject, xem artifact 'rejects'"
+            exit 1
           fi
-          git add -A
-          git -c user.name=ci -c user.email=ci@localhost commit -qm "FinaSU, SUSFS, NoMount"
+          # Không dùng 10_enable_susfs_for_ksu.patch: FinaSU đã tích hợp sẵn phía KernelSU.
 
-      - name: Cache ccache
-        uses: actions/cache@v5
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: ccache-a15-66-${{ inputs.lto }}-${{ inputs.hook }}-${{ github.run_id }}
-          restore-keys: ccache-a15-66-${{ inputs.lto }}-${{ inputs.hook }}-
-
-      - name: Cấu hình và build Image
-        env:
-          HOOK: ${{ inputs.hook }}
-          LTO: ${{ inputs.lto }}
+      - name: Tích hợp FinaSU (built-in)
         run: |
-          set -euo pipefail
-          ccache -M 5G
-          export CCACHE_COMPILERCHECK=content CCACHE_BASEDIR="$GITHUB_WORKSPACE"
-          MK=(make -C common -j"$(nproc --all)" O="$PWD/out" ARCH=arm64 LLVM=1 LLVM_IAS=1
-              CC="ccache clang" HOSTCC="ccache clang"
-              KSU_EXPECTED_SIZE="$KSU_SIZE" KSU_EXPECTED_HASH="$KSU_HASH" KSU_REQUIRE_PREINIT=1)
+          WS="$PWD"
+          cd kernel
+          # FinaSU phải nằm trong cây kernel để symlink tương đối hoạt động
+          mv "$WS/FinaSU" ./FinaSU
+          cd common
+          sh ../FinaSU/kernel/setup.sh --dir "$PWD/../FinaSU"
+          sh ../FinaSU/kernel/tools/check_susfs_inline.sh "$PWD"
 
-          "${MK[@]}" gki_defconfig
+      - name: Tích hợp NoMount (built-in)
+        run: |
+          mv NoMount kernel/NoMount
+          cd kernel/common
+          test -f ../NoMount/kernel/src/Kconfig
+          ln -sfn ../../NoMount/kernel/src fs/nomount
+          grep -q 'CONFIG_NOMOUNT' fs/Makefile || printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || \
+            sed -i '$ s|^endmenu|source "fs/nomount/Kconfig"\nendmenu|' fs/Kconfig
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig || echo 'source "fs/nomount/Kconfig"' >> fs/Kconfig
 
-          CFG=(common/scripts/config --file out/.config)
-          "${CFG[@]}" -e KSU -e KPROBES -e KALLSYMS_ALL -e EXT4_FS -e HEADERS_INSTALL \
-            -e KSU_SUSFS -e NOMOUNT -d LOCALVERSION_AUTO
-          for o in SUS_PATH SUS_MOUNT SUS_KSTAT SPOOF_UNAME ENABLE_LOG HIDE_KSU_SUSFS_SYMBOLS \
-                   SPOOF_CMDLINE_OR_BOOTCONFIG OPEN_REDIRECT SUS_MAP PRIORITY_UID_FILTER; do
-            "${CFG[@]}" -e "KSU_SUSFS_$o"
+      - name: Cấu hình kernel
+        run: |
+          cd kernel/common
+          cat >> arch/arm64/configs/gki_defconfig << 'EOF'
+          CONFIG_KSU=y
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_HOOK_SUSFS_INLINE=y
+          CONFIG_NOMOUNT=y
+          CONFIG_KPROBES=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_HEADERS_INSTALL=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          EOF
+
+          # Bỏ hậu tố -dirty và danh sách protected exports (tránh lỗi module vendor/system_dlkm)
+          sed -i 's/-maybe-dirty//g; s/-dirty//g' scripts/setlocalversion
+          for f in android/abi_gki_protected_exports*; do
+            if [ -f "$f" ]; then : > "$f"; fi
           done
 
-          if [ "$HOOK" = inline ]; then
-            "${CFG[@]}" -d KSU_HOOK_TRACEPOINT -e KSU_HOOK_SUSFS_INLINE
-          else
-            "${CFG[@]}" -d KSU_HOOK_SUSFS_INLINE -e KSU_HOOK_TRACEPOINT
-          fi
+          CLANG_VERSION=$(sed -n 's/^CLANG_VERSION=//p' build.config.constants)
+          test -n "$CLANG_VERSION"
+          CLANG_BIN="$GITHUB_WORKSPACE/kernel/prebuilts/clang/host/linux-x86/clang-$CLANG_VERSION/bin"
+          test -x "$CLANG_BIN/clang"
+          echo "$CLANG_BIN" >> "$GITHUB_PATH"
+          export PATH="$CLANG_BIN:$PATH"
 
+          for v in BRANCH KMI_GENERATION; do
+            val=$(cat build.config.constants build.config.common | sed -n "s/^$v=//p" | head -n1)
+            if [ -n "$val" ]; then echo "$v=$val" >> "$GITHUB_ENV"; fi
+          done
+
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 gki_defconfig
           if [ "$LTO" = thin ]; then
-            "${CFG[@]}" -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+            scripts/config --file out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          else
+            scripts/config --file out/.config -d LTO_CLANG_THIN -e LTO_CLANG_FULL
           fi
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-          "${MK[@]}" olddefconfig
-
-          # Dừng ngay nếu olddefconfig âm thầm tắt mất tính năng
-          HOOKCFG=CONFIG_KSU_HOOK_TRACEPOINT
-          [ "$HOOK" = inline ] && HOOKCFG=CONFIG_KSU_HOOK_SUSFS_INLINE
-          for c in CONFIG_KSU CONFIG_KSU_SUSFS CONFIG_NOMOUNT "$HOOKCFG"; do
-            grep -qx "$c=y" out/.config || { echo "::error::$c chưa được bật"; exit 1; }
+          for c in KSU KSU_SUSFS KSU_HOOK_SUSFS_INLINE NOMOUNT; do
+            grep -q "^CONFIG_$c=y" out/.config || { echo "::error::CONFIG_$c chưa được bật"; exit 1; }
           done
 
-          "${MK[@]}" Image
-          ccache -s
-
-          for s in kernelsu_init susfs_init; do
-            grep -qE " $s(\.|$)" out/System.map || { echo "::error::thiếu symbol $s"; exit 1; }
-          done
+      - name: Build Image
+        run: |
+          cd kernel/common
+          make -j"$(nproc --all)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            KSU_EXPECTED_SIZE="$KSU_EXPECTED_SIZE" \
+            KSU_EXPECTED_HASH="$KSU_EXPECTED_HASH" \
+            KSU_REQUIRE_PREINIT=1 \
+            Image 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          test -f out/arch/arm64/boot/Image
 
       - name: Đóng gói AnyKernel3
-        env:
-          SUSFS_REF: ${{ inputs.susfs_ref }}
         run: |
-          set -euo pipefail
-          SUB=$(make -s -C common kernelversion)
-          NAME="AK3_A15-6.6-${SUB}-$(date -u +%Y%m%d)-r${GITHUB_RUN_NUMBER}"
-          echo "NAME=$NAME" >> "$GITHUB_ENV"
+          KVER=$(make -s -C kernel/common O=out ARCH=arm64 LLVM=1 kernelversion | tail -n1)
+          echo "KVER=$KVER" >> "$GITHUB_ENV"
 
-          cd AnyKernel3
-          rm -rf .git .github README.md ramdisk patch modules
-          cp ../out/arch/arm64/boot/Image .
-          cat > anykernel.sh <<'EOF'
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AK3
+          rm -rf AK3/.git AK3/.github AK3/README.md AK3/modules AK3/patch AK3/ramdisk
+          cp kernel/common/out/arch/arm64/boot/Image AK3/
+
+          cat > AK3/anykernel.sh << EOF
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=GKI android15-6.6 FinaSU + SUSFS + NoMount
+          kernel.string=GKI $KVER FinaSU SUSFS NoMount
           do.devicecheck=0
           do.modules=0
           do.systemless=0
           do.cleanup=1
           do.cleanuponabort=0
           supported.versions=
+          supported.patchlevels=
           '; }
 
-          BLOCK=boot
-          IS_SLOT_DEVICE=auto
-          RAMDISK_COMPRESSION=auto
-          PATCH_VBMETA_FLAG=auto
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
 
-          . tools/ak3-core.sh
+          . tools/ak3-core.sh;
 
-          split_boot
-          flash_boot
+          # GKI android15: ramdisk nằm ở init_boot, chỉ thay kernel trong boot
+          split_boot;
+          flash_boot;
           EOF
 
           {
-            echo "Kernel: $(cat ../out/include/config/kernel.release)"
-            echo "FinaSU: $(git -C ../FinaSU rev-parse HEAD)"
-            echo "NoMount: $(git -C ../NoMount rev-parse HEAD)"
-            echo "SUSFS: $(git -C ../susfs4ksu rev-parse HEAD) ($SUSFS_REF)"
+            echo "Kernel:  $KVER ($KERNEL_BRANCH, $(git -C kernel/common rev-parse --short HEAD))"
+            echo "FinaSU:  $(git -C kernel/FinaSU log -1 --format='%h %cs')"
+            echo "NoMount: $(git -C kernel/NoMount log -1 --format='%h %cs')"
+            echo "SUSFS:   $(git -C susfs4ksu log -1 --format='%h %cs')"
+            echo "Manager: $(basename manager/*.apk)"
           } | tee build-info.txt
+          cp build-info.txt AK3/
           cat build-info.txt >> "$GITHUB_STEP_SUMMARY"
-          zip -qr9 "../$NAME.zip" .
 
-      - name: Upload AnyKernel3
+          (cd AK3 && zip -r9 ../AK3_A15-6.6.zip .)
+
+      # Tải artifact này về là flash được luôn (không bị zip lồng zip)
+      - name: Upload AK3_A15-6.6
         uses: actions/upload-artifact@v6
         with:
-          name: ${{ env.NAME }}
-          path: AnyKernel3/
+          name: AK3_A15-6.6
+          path: AK3/
           if-no-files-found: error
 
-      - name: Upload log lỗi patch
-        if: failure()
+      - name: Upload manager APK
         uses: actions/upload-artifact@v6
         with:
-          name: rejects
-          path: |
-            common/**/*.rej
-            out/.config
-          if-no-files-found: ignore
+          name: FinaSU-manager
+          path: manager/*.apk
 
       - name: Tạo Release
         if: ${{ inputs.release }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$NAME" "$NAME.zip" -R "$GITHUB_REPOSITORY" \
-            --title "$NAME" --notes-file AnyKernel3/build-info.txt
+          gh release create "a15-6.6-${KVER}-r${GITHUB_RUN_NUMBER}" \
+            -R "$GITHUB_REPOSITORY" \
+            --title "GKI A15 $KVER FinaSU + SUSFS + NoMount" \
+            --notes-file build-info.txt \
+            AK3_A15-6.6.zip manager/*.apk
+
+      - name: Upload log khi lỗi
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: rejects
+          path: |
+            build.log
+            kernel/common/**/*.rej
+          if-no-files-found: ignore
