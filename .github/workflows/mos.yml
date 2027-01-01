@@ -14,6 +14,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          repository: IamMapleZeng/MyOwnScreen
+          ref: main
 
       - uses: actions/setup-java@v6
         with:
